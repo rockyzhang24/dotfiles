@@ -291,7 +291,9 @@ end
 
 set_keymaps()
 
+local grep_delimiter = '\31'
 local rg_prefix = 'rg --column --line-number --no-heading --color=always --smart-case --with-filename'
+    .. " --field-match-separator '" .. grep_delimiter .. "'"
 -- Use bat to preview text file
 local bat_prefix = 'bat --color=always --paging=never --style=numbers'
 local fd_prefix = 'fd --hidden --follow --color=never --type f --type l '
@@ -303,13 +305,13 @@ local diff_pager = 'delta --width $FZF_PREVIEW_COLUMNS' .. (delta_opts ~= '' and
 
 ---Get the command to decorate input lines, e.g., prepend a devicon to the filename. This command
 ---gets input through a pipe.
----For example, fd --type f | dressup_cmd('fd')
+---For example, fd --type f | format_entries_cmd('fd')
 ---@param source string Different types of input such as 'fd', 'git_status', etc
-local function dressup_cmd(source)
+local function format_entries_cmd(source)
     return string.format(
         'nvim -n --headless -u NONE -i NONE --cmd "colorscheme "'
             .. vim.g.colorscheme
-            .. " --cmd \"lua require('rockyz.headless.fzf_dressup').dressup('%s')\" +q",
+            .. " --cmd \"lua require('rockyz.headless.fzf_entries').write_entries('%s')\" +q",
         source
     )
 end
@@ -415,14 +417,20 @@ local common_opts = {
 ---Get fzf options
 ---@param from_resume? boolean Whether the finder is called by fzf resume
 ---@param extra? string[] Extra options
+---@param cache_query? boolean
 ---@return string[]
-local function get_fzf_opts(from_resume, extra)
+local function get_fzf_opts(from_resume, extra, cache_query)
     extra = extra or {}
-    local fzf_opts = vim.list_extend(vim.deepcopy(common_opts), {
-        -- Cache the query for fzf resume
-        '--bind',
-        'result:execute-silent(echo {q} > ' .. cached_fzf_query .. ')',
-    })
+    local fzf_opts = vim.deepcopy(common_opts)
+
+    if cache_query ~= false then
+        vim.list_extend(fzf_opts, {
+            -- Cache the query for fzf resume
+            '--bind',
+            'result:execute-silent(printf "%s\\n" {q} > ' .. cached_fzf_query .. ')',
+        })
+    end
+
     -- When the finder is called by fzf resume, use the fzf's start event to fetch the cached query
     if from_resume then
         fzf_opts = vim.list_extend(fzf_opts, {
@@ -474,14 +482,17 @@ end
 ---
 ---expect_keys(opts) returns 'enter,ctrl-x,ctrl-v,ctrl-t,ctrl-m,ctrl-n'
 ---
----@param opts rockyz.fzf.ExpectKeysOpts
+
+local default_expect_keys = { 'enter', 'ctrl-x', 'ctrl-v', 'ctrl-t' }
+
+---@param opts? rockyz.fzf.ExpectKeysOpts
 ---@return string
 local function expect_keys(opts)
-    local default = { 'enter', 'ctrl-x', 'ctrl-v', 'ctrl-t' }
+    opts = opts or {}
     local keys = {}
 
     if opts.include_defaults ~= false then
-        vim.list_extend(keys, default)
+        vim.list_extend(keys, default_expect_keys)
     end
 
     vim.list_extend(keys, opts.extra or {})
@@ -552,8 +563,9 @@ local function close_pipe()
     end
 end
 
+---@param session_id integer
 ---@param callback fun()
-local function open_pipe(callback)
+local function open_pipe(session_id, callback)
     if not ensure_fifo() then
         return
     end
@@ -565,6 +577,11 @@ local function open_pipe(callback)
     vim.uv.fs_open(fifo_path, 'w', -1, vim.schedule_wrap(function(err, fd)
         if err then
             notify.error('[FZF] Failed to open fifo: ' .. err)
+            return
+        end
+
+        if not is_active_session(session_id) then
+            vim.uv.fs_close(fd)
             return
         end
 
@@ -608,7 +625,8 @@ end
 ---@param entries string[] Fzf entries
 ---@param is_multiline? boolean Whether each entry is a multiline item
 local function emit(entries, is_multiline)
-    open_pipe(function()
+    local session_id = fzf_ctx.cur_session_id
+    open_pipe(session_id, function()
         write(entries, is_multiline)
     end)
 end
@@ -696,7 +714,7 @@ local function open_files(key, filepaths)
         return
     end
     for _, filepath in ipairs(filepaths) do
-        if vim.fn.fnamemodify(filepath, ':p') ~= vim.fn.expand('%:p') then
+        if action ~= 'edit' or vim.fn.fnamemodify(filepath, ':p') ~= vim.fn.expand('%:p') then
             vim.cmd(action .. ' ' .. vim.fn.fnameescape(filepath))
         end
     end
@@ -715,7 +733,7 @@ end
 local function remote_call(fn, arg)
     arg = arg or ''
     return string.format(
-        "nvim --server $NVIM --remote-expr \"v:lua.require(\'rockyz.fzf\').%s(%s)\"",
+        "nvim --server $NVIM --remote-expr \"v:lua.require('rockyz.fzf').%s(%s)\"",
         fn,
         arg
     )
@@ -733,8 +751,8 @@ end
 
 local function files(from_resume)
     -- Each entry: <icon> <filename>\t<absolute_path>
-    local fd_cwd_cmd = fd_prefix .. ' | ' .. dressup_cmd('fd')
-    local fd_home_cmd = 'cd "$HOME"; ' .. fd_prefix .. ' | ' .. dressup_cmd('fd')
+    local fd_cwd_cmd = fd_prefix .. ' | ' .. format_entries_cmd('fd')
+    local fd_home_cmd = 'cd "$HOME"; ' .. fd_prefix .. ' | ' .. format_entries_cmd('fd')
     local prompt_cwd = shortpath(vim.uv.cwd())
 
     local spec = {
@@ -749,7 +767,7 @@ local function files(from_resume)
             '--prompt',
             prompt_cwd,
             '--expect',
-            expect_keys({ include_defaults = true }),
+            expect_keys(),
             '--preview',
             fzf_previewer .. ' {2}',
             '--header',
@@ -811,7 +829,7 @@ local function old_files(from_resume)
             '--tiebreak',
             'index',
             '--expect',
-            expect_keys({ include_defaults = true }),
+            expect_keys(),
             '--header',
             ':: ALT-F (reveal in Finder)',
             '--preview',
@@ -840,7 +858,7 @@ end
 --------------------------------------------------------------------------------
 
 local function dot_files(from_resume)
-    local git_cmd = 'ls-gitfiles dot | ' .. dressup_cmd('ls_gitfiles')
+    local git_cmd = 'ls-gitfiles dot | ' .. format_entries_cmd('ls_gitfiles')
 
     local spec = {
         ['sink*'] = files_sink,
@@ -852,21 +870,20 @@ local function dot_files(from_resume)
             '--prompt',
             '.dotfiles> ',
             '--expect',
-            expect_keys({ include_defaults = true }),
+            expect_keys(),
             '--header',
             ':: ALT-F (reveal in Finder)',
             '--preview',
-            'line={} \
+            'line={}; \
             if [[ "${line:1:2}" =~ D ]]; then \
-                if git --git-dir="$HOME/dotfiles" --work-tree="$HOME" show HEAD:{3} | file - | grep -q text; then \
-                    git --git-dir="$HOME/dotfiles" --work-tree="$HOME" show HEAD:{3} | bat --color=always --style=numbers \
+                if git --git-dir="$HOME/dotfiles" --work-tree="$HOME" show HEAD:{2} | file - | grep -q text; then \
+                    git --git-dir="$HOME/dotfiles" --work-tree="$HOME" show HEAD:{2} | bat --color=always --style=numbers; \
                 else \
-                    echo "No preview for this deleted file" \
-                fi \
+                    echo "No preview for this deleted file"; \
+                fi; \
             else \
-                ' .. fzf_previewer .. ' {3} \
-            fi \
-            ',
+                ' .. fzf_previewer .. ' {3}; \
+            fi',
             '--accept-nth',
             '{3}',
             '--bind',
@@ -891,7 +908,8 @@ end
 --------------------------------------------------------------------------------
 
 ---@param selection_file string Path to a temporary file containing the selected fzf entries
-function actions.delete_buffers(selection_file)
+---@param protected_bufnr? integer
+function actions.delete_buffers(selection_file, protected_bufnr)
     local lines = read_file(selection_file)
 
     for _, line in ipairs(lines) do
@@ -899,25 +917,26 @@ function actions.delete_buffers(selection_file)
         -- The 3rd field is the buffer id
         local bufnr = tonumber(fields[3])
         -- MRU history entries use 0 as the placeholder because they are not loaded buffers
-        if bufnr and bufnr > 0 then
+        if bufnr and bufnr > 0 and bufnr ~= protected_bufnr then
             require('rockyz.utils.buf').bufdelete({ bufnr = bufnr, wipe = true })
         end
     end
 end
 
 local function buffers_build_entries()
-    local bufnrs = vim.api.nvim_list_bufs()
     local max_bufnr = 0
-    local bufinfo_list = vim.iter(bufnrs):map(function(bufnr)
+    local bufinfo_list = {}
+
+    for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
         if
             vim.api.nvim_buf_is_valid(bufnr)
             and vim.fn.buflisted(bufnr) == 1
             and vim.bo[bufnr].filetype ~= 'qf'
         then
-            max_bufnr = bufnr > max_bufnr and bufnr or max_bufnr
-            return vim.fn.getbufinfo(bufnr)[1]
+            max_bufnr = math.max(max_bufnr, bufnr)
+            table.insert(bufinfo_list, vim.fn.getbufinfo(bufnr)[1])
         end
-    end):totable()
+    end
 
     table.sort(bufinfo_list, function(a, b)
         return a.lastused > b.lastused
@@ -972,6 +991,7 @@ function M.buffers_source()
 end
 
 local function buffers(from_resume)
+    local protected_bufnr = vim.api.nvim_get_current_buf()
     local spec = {
         ['sink*'] = function(lines)
             local key = lines[1]
@@ -981,7 +1001,7 @@ local function buffers(from_resume)
                 return
             end
             local action = open_file_keymaps[key]
-            action = action and action .. ' | buffer ' or 'buffer '
+            action = action and action ~= 'edit' and action .. ' | buffer ' or 'buffer '
             for i = 2, #lines do
                 local bufnr = lines[i]
                 vim.cmd(action .. bufnr)
@@ -991,8 +1011,6 @@ local function buffers(from_resume)
             '--multi',
             '--delimiter',
             '\t',
-            '--header-lines',
-            '1',
             '--with-nth',
             '4..',
             '--accept-nth',
@@ -1002,7 +1020,7 @@ local function buffers(from_resume)
             '--header',
             ':: ALT-BS (delete buffers)',
             '--expect',
-            expect_keys({ include_defaults = true }),
+            expect_keys(),
             '--preview',
             '[[ {1} == "[No Name]" ]] && echo "" || ' .. bat_prefix .. ' --highlight-line {2} -- {1}',
             '--preview-window',
@@ -1011,7 +1029,7 @@ local function buffers(from_resume)
             make_label_bind('{4..}'),
             '--bind',
             "alt-bs:execute-silent(" ..
-                remote_call('actions.delete_buffers', "'{+f}'") .. " \
+                remote_call('actions.delete_buffers', string.format("'{+f}', %d", protected_bufnr)) .. " \
             )+reload( \
                 cat " .. fifo_path .. " \
             )+execute-silent(" ..
@@ -1123,14 +1141,23 @@ local function bufs_and_mru(from_resume)
             local action = open_file_keymaps[key]
             for i = 2, #lines do
                 -- Each line: <fullname>\t<lnum>\t<bufnr>\t<[bufnr]> <flag> <icon> <bufname>
-                local fields = vim.split(lines[i], '\t', { plain = true, trimempty = true })
+                local fields = vim.split(lines[i], '\t', { plain = true })
                 local filename = fields[1]
                 local bufnr = tonumber(fields[3])
-                local cmd = bufnr ~= 0 and ('buffer ' .. bufnr) or ('edit ' .. vim.fn.fnameescape(filename))
-                if key ~= 'enter' then
-                    vim.cmd(action)
+                local cmd
+
+                if bufnr and bufnr > 0 and vim.api.nvim_buf_is_valid(bufnr) then
+                    cmd = 'buffer ' .. bufnr
+                elseif filename and filename ~= '' then
+                    cmd = 'edit ' .. vim.fn.fnameescape(filename)
                 end
-                vim.cmd(cmd)
+
+                if cmd then
+                    if key ~= 'enter' then
+                        vim.cmd(action)
+                    end
+                    vim.cmd(cmd)
+                end
             end
         end,
         options = get_fzf_opts(from_resume, {
@@ -1148,7 +1175,7 @@ local function bufs_and_mru(from_resume)
             '--tiebreak',
             'index',
             '--expect',
-            expect_keys({ include_defaults = true }),
+            expect_keys(),
             '--preview',
             '[[ {1} == "[No Name]" ]] && echo "" || ' .. bat_prefix .. ' --highlight-line {2} -- {1}',
             '--preview-window',
@@ -1210,6 +1237,10 @@ local function search_history(from_resume)
             end
 
             local query = lines[2]
+            if not query then
+                return
+            end
+
             vim.cmd('stopinsert')
             vim.api.nvim_feedkeys('/' .. query, 'n', true)
 
@@ -1256,7 +1287,12 @@ local function command_history(from_resume)
     local spec = {
         ['sink*'] = function(lines)
             local key = lines[1]
+
             local cmd = lines[2]
+            if not cmd then
+                return
+            end
+
             if key == 'enter' then
                 -- ENTER to execute the command
                 vim.cmd(cmd)
@@ -1429,7 +1465,7 @@ local function marks(from_resume)
             '--header',
             ':: ALT-BS (delete marks)',
             '--expect',
-            expect_keys({ include_defaults = true }),
+            expect_keys(),
             '--preview',
             ' [[ -f {2} ]] && ' .. bat_prefix .. ' --highlight-line {3} -- {2} || echo File does not exist, no preview!',
             '--preview-window',
@@ -1636,7 +1672,7 @@ local function args(from_resume)
                     vim.cmd(action)
                 end
                 local index = tonumber(lines[i])
-                vim.cmd('argument! ' .. index)
+                vim.cmd('hide argument ' .. index)
             end
         end,
         options = get_fzf_opts(from_resume, {
@@ -1651,7 +1687,7 @@ local function args(from_resume)
             '--header',
             ':: ALT-BS (delete from arglist)',
             '--expect',
-            expect_keys({ include_defaults = true }),
+            expect_keys(),
             '--preview',
             bat_prefix .. ' -- {2}',
             '--bind',
@@ -1689,9 +1725,18 @@ local function helptags(from_resume)
         ['sink*'] = function(lines)
             if #lines > 2 then
                 notify.warn('[FZF] Multiple selection is not supported here')
+                return
             end
+
             local key = lines[1]
-            local tag = string.match(lines[2], '^(.-)\t')
+
+            local entry = lines[2]
+            if not entry then
+                return
+            end
+
+            local tag = string.match(entry, '^(.-)\t')
+
             if key == 'enter' or key == 'ctrl-x' then
                 vim.cmd('help ' .. tag)
             elseif key == 'ctrl-v' then
@@ -1711,7 +1756,7 @@ local function helptags(from_resume)
             '--prompt',
             'Helptags> ',
             '--expect',
-            expect_keys({ include_defaults = true }),
+            expect_keys(),
             '--header',
             ':: CTRL-V (open in vertical split), CTRL-T (open in new tab)',
             '--preview',
@@ -2158,26 +2203,26 @@ local function qf_items_fzf(win_local, from_resume)
             elseif key == 'enter' and #lines == 2 then
                 -- ENTER with a single selection: display the error
                 local nr = string.match(lines[2], '^%d+')
-                vim.cmd(nr .. (win_local and 'll!' or 'cc!'))
+                vim.cmd('hide ' .. nr .. (win_local and 'll' or 'cc'))
             else
                 -- ENTER/CTRL-X/CTRL-V/CTRL-T with multiple selections
                 local action = open_file_keymaps[key]
 
                 for i = 2, #lines do
-                    if action ~= 'edit' then
-                        vim.cmd(action)
-                    end
                     local idx = tonumber(string.match(lines[i], '^%d+'))
                     local item = list.items[idx]
                     local bufnr = item.bufnr
-                    if bufnr > 0 and vim.api.nvim_buf_is_loaded(bufnr) then
-                        vim.cmd('buffer! ' .. bufnr)
-                    elseif bufnr > 0 then
-                        vim.cmd('edit! ' .. vim.fn.fnameescape(vim.api.nvim_buf_get_name(bufnr)))
-                    else
+
+                    if bufnr <= 0 or not vim.api.nvim_buf_is_valid(bufnr) then
                         notify.warn('[FZF] Selected quickfix item has no file')
                         goto continue
                     end
+
+                    if action ~= 'edit' then
+                        vim.cmd(action)
+                    end
+
+                    vim.cmd('hide buffer ' .. bufnr)
 
                     local lnum = item.lnum or 0
                     if lnum > 0 then
@@ -2469,7 +2514,10 @@ local function build_live_grep_opts(rg, rg_query, path, prompt, extra_opts, from
 
     -- Print quickfix title used in winbar of quickfix window
     -- E.g., "Live Grep: Rg Query foo | Fzf Query bar"
-    local print_qf_title = 'transform(rg_query=$(cat ' .. cached_rg_query .. '); rg_query=${rg_query:-[empty]}; fzf_query=$(cat ' .. cached_fzf_query .. '); fzf_query=${fzf_query:-[empty]}; echo "print(' .. prompt .. ': Rg Query $rg_query | Fzf Query $fzf_query)")'
+    local print_qf_title = 'transform(rg_query=$(cat '
+        .. cached_rg_query .. '); rg_query=${rg_query:-[empty]}; fzf_query=$(cat '
+        .. cached_fzf_query .. '); fzf_query=${fzf_query:-[empty]}; echo "print('
+        .. prompt .. ': Rg Query $rg_query | Fzf Query $fzf_query)")'
 
     local opts = vim.list_extend(vim.deepcopy(common_opts), {
         '--ansi',
@@ -2482,7 +2530,9 @@ local function build_live_grep_opts(rg, rg_query, path, prompt, extra_opts, from
         'change:reload:' .. rg .. ' {q} ' .. escaped_path .. ' || true',
         '--bind',
         -- Cache the query into the specific tempfile based on the current mode
-        'result:execute-silent([[ ! $FZF_PROMPT =~ FZF ]] && echo {q} > ' .. cached_rg_query .. ' || echo {q} > ' .. cached_fzf_query .. ')',
+        'result:execute-silent([[ ! $FZF_PROMPT =~ FZF ]] && printf "%s\\n" {q} > '
+            .. cached_rg_query .. ' || printf "%s\\n" {q} > '
+            .. cached_fzf_query .. ')',
         '--bind',
         'alt-m:transform:\
         [[ ! $FZF_PROMPT =~ FZF ]] && { \
@@ -2490,12 +2540,14 @@ local function build_live_grep_opts(rg, rg_query, path, prompt, extra_opts, from
             echo "unbind(change)+change-prompt(' .. prompt .. ' [FZF]> )+enable-search+transform-query(cat ' .. cached_fzf_query .. ')"; \
         } || { \
             rm ' .. in_fzf_mode .. '; \
-            echo "change-prompt(' .. prompt .. ' [RG]> )+disable-search+reload(' .. rg .. ' {q} || true)+rebind(change)+transform-query(cat ' .. cached_rg_query .. ')"\
+            echo "change-prompt(' .. prompt .. ' [RG]> )+disable-search+transform-query(cat ' .. cached_rg_query .. ')+reload(' .. rg .. ' \\{q} ' .. escaped_path .. ' || true)+rebind(change)" \
         }',
         '--bind',
         make_label_bind(tildefy_home('{1}') .. ':{2}:{3}'),
         '--delimiter',
-        ':',
+        grep_delimiter,
+        '--with-nth',
+        '{1}:{2}:{3}:{4..}',
         '--header',
         ':: ALT-M (toggle FZF mode and RG mode), CTRL-Q (send to quickfix), CTRL-L (send to loclist)',
         '--bind',
@@ -2519,6 +2571,15 @@ local function build_live_grep_opts(rg, rg_query, path, prompt, extra_opts, from
     return vim.list_extend(opts, extra_opts)
 end
 
+local function parse_grep_entry(line)
+    local fields = vim.split(line, grep_delimiter, { plain = true })
+    local lnum, col = tonumber(fields[2]), tonumber(fields[3])
+    if #fields < 4 or fields[1] == '' or not lnum or not col then
+        return
+    end
+    return fields[1], lnum, col, table.concat(fields, grep_delimiter, 4)
+end
+
 ---Send selections in grep to quickfix or location list
 ---@param lines string[] lines[1] is the key, lines[2] is the quickfix title and lines[3..] are
 ---selected entries
@@ -2527,15 +2588,17 @@ local function grep_send_to_qf(lines, is_loclist)
     local qf_items = {}
 
     for i = 3, #lines do
-        local filename, lnum, col, text = lines[i]:match('^([^:]+):([^:]+):([^:]+):(.*)$')
-        local bufnr = vim.fn.bufnr(filename)
-        table.insert(qf_items, {
-            bufnr = bufnr ~= -1 and bufnr or nil,
-            filename = filename,
-            lnum = tonumber(lnum),
-            col = tonumber(col),
-            text = text,
-        })
+        local filename, lnum, col, text = parse_grep_entry(lines[i])
+        if filename then
+            local bufnr = vim.fn.bufnr(filename)
+            table.insert(qf_items, {
+                bufnr = bufnr ~= -1 and bufnr or nil,
+                filename = filename,
+                lnum = lnum,
+                col = col,
+                text = text,
+            })
+        end
     end
 
     table.sort(qf_items, function(a, b)
@@ -2573,10 +2636,12 @@ local function grep_sink(lines)
         grep_send_to_qf(lines, true)
     else
         for i = 2, #lines do
-            local filename, lnum, col = lines[i]:match('^([^:]+):([^:]+):([^:]+):.*$')
-            local cmd = open_file_keymaps[key] or 'edit'
-            vim.cmd(cmd .. ' ' .. vim.fn.fnameescape(filename))
-            vim.api.nvim_win_set_cursor(0, { tonumber(lnum), tonumber(col) - 1 })
+            local filename, lnum, col = parse_grep_entry(lines[i])
+            if filename then
+                local cmd = open_file_keymaps[key] or 'edit'
+                vim.cmd(cmd .. ' ' .. vim.fn.fnameescape(filename))
+                vim.api.nvim_win_set_cursor(0, { lnum, col - 1 })
+            end
         end
     end
 end
@@ -2625,7 +2690,7 @@ local function live_grep_cur_buffer(from_resume)
         ['sink*'] = grep_sink,
         options = build_live_grep_opts(rg_cmd, '', filename, 'Buffer [LGrep]', {
             '--with-nth',
-            '2..',
+            '{2}:{3}:{4..}',
             '--header',
             ':: Current Buf: ' .. vim.fn.expand('%:~:.'),
         }, from_resume)
@@ -2649,34 +2714,35 @@ local function get_current_word(from_resume)
         rg_query = cached_grep_word_rg_query
     elseif mode == 'v' or mode == 'V' or mode == '\22' then
         local saved_reg = vim.fn.getreginfo('v')
+        local saved_unnamed = vim.fn.getreginfo('"')
         vim.cmd([[noautocmd sil norm "vy]])
-        rg_query = vim.fn.getreg('v')
+        rg_query = table.concat(vim.fn.getreg('v', 1, true), '\n')
         vim.fn.setreg('v', saved_reg)
+        vim.fn.setreg('"', saved_unnamed)
     else
         rg_query = vim.fn.expand('<cword>')
     end
 
     cached_grep_word_rg_query = rg_query
 
-    -- Print quickfix title used in winbar of quickfix window
-    -- E.g., "Word Grep: Word/Selection foo | Fzf Query bar"
-    local qf_title_prefix = 'print(Word Grep: [Word/Selection] '
-        .. (rg_query == '' and '[empty]' or rg_query)
-        .. ', [Fzf Query] '
-
-    local print_qf_title = 'transform(printf '
-        .. shellescape('%s%s%s\\n')
-        .. ' '
-        .. shellescape(qf_title_prefix)
-        .. ' {q} '
-        .. shellescape(')')
-        .. ')'
-
     local spec = {
-        ['sink*'] = grep_sink,
+        ['sink*'] = function(lines)
+            local fzf_query = table.remove(lines, 1) or ''
+            local key = lines[1]
+            if key == 'ctrl-q' or key == 'ctrl-l' then
+                local title = 'Word Grep: [Word/Selection] '
+                .. (rg_query == '' and '[empty]' or rg_query)
+                .. ', [Fzf Query] ' .. fzf_query
+                table.insert(lines, 2, title)
+            end
+            grep_sink(lines)
+        end,
         options = get_fzf_opts(from_resume, {
+            '--print-query',
             '--delimiter',
-            ':',
+            grep_delimiter,
+            '--with-nth',
+            '{1}:{2}:{3}:{4..}',
             '--prompt',
             'Word [Grep]> ',
             '--preview-window',
@@ -2690,16 +2756,16 @@ local function get_current_word(from_resume)
             '--bind',
             'enter:print()+accept,ctrl-x:print(ctrl-x)+accept,ctrl-v:print(ctrl-v)+accept,ctrl-t:print(ctrl-t)+accept',
             '--bind',
-            'ctrl-q:print(ctrl-q)+' .. print_qf_title .. '+accept',
+            'ctrl-q:print(ctrl-q)+accept',
             '--bind',
-            'ctrl-l:print(ctrl-l)+' .. print_qf_title .. '+accept',
+            'ctrl-l:print(ctrl-l)+accept',
             '--bind',
             'ctrl-/:change-preview-window(right,60%|hidden|)',
         }),
     }
 
-    rg_query = vim.fn.escape(rg_query, '.*+?()[]{}\\|^$')
-    local rg_cmd = rg_prefix .. ' -- ' .. vim.fn['fzf#shellescape'](rg_query) .. ' || true'
+    local escaped_query = vim.fn.escape(rg_query, '.*+?()[]{}\\|^$')
+    local rg_cmd = rg_prefix .. ' -- ' .. vim.fn['fzf#shellescape'](escaped_query) .. ' || true'
 
     fzf(spec, rg_cmd)
 end
@@ -2755,10 +2821,14 @@ local function symbol_conversion(symbols, ctx, guide_prev, all_entries, all_item
         for i, symbol in ipairs(_symbols) do
 
             local filename, range
+            local position_bufnr = bufnr
             if symbol.location then
                 -- LSP's WorkspaceSymbol[]
-                filename = vim.uri_to_fname(symbol.location.uri)
+                filename = vim.uri.to_fname(symbol.location.uri)
                 range = symbol.location.range
+                if range then
+                    position_bufnr = vim.uri.to_buf(symbol.location.uri)
+                end
             elseif symbol.selectionRange then
                 -- LSP's DocumentSymbol[]
                 filename = vim.api.nvim_buf_get_name(bufnr)
@@ -2778,14 +2848,14 @@ local function symbol_conversion(symbols, ctx, guide_prev, all_entries, all_item
 
                 local col = range['start'].character
                 if col > 0 then
-                    local line = api.get_lines(bufnr, { row })[row]
+                    local line = api.get_lines(position_bufnr, { row })[row]
                     col = vim.str_byteindex(line, offset_encoding, col, false)
                 end
                 col = col + 1
 
                 local end_col = range['end'].character
                 if end_col > 0 then
-                    local end_line = api.get_lines(bufnr, { end_row })[end_row]
+                    local end_line = api.get_lines(position_bufnr, { end_row })[end_row]
                     end_col = vim.str_byteindex(end_line, offset_encoding, end_col, false)
                 end
                 end_col = end_col + 1
@@ -3020,6 +3090,12 @@ local function locations_to_entries_and_items(locations, ctx, all_entries, all_i
         return
     end
 
+    -- Some LSP methods, e.g. textDocument/definition, can return a single Location, but
+    -- locations_to_items() expects a list.
+    if locations.uri then
+        locations = { locations }
+    end
+
     local client = vim.lsp.get_client_by_id(ctx.client_id)
     if not client then
         return
@@ -3221,10 +3297,6 @@ local function diagnostics(from_resume, opts)
 
     local title = string.format('Diagnostics (%s)', opts.all and 'workspace' or 'document')
     local spec = {
-        -- NOTE:
-        -- Even though diagnostics are multi-line items, `lines` contains linewise contents
-        -- rather than the whole item. However, we can get the index of each item easily because
-        -- it is the number in the beginning of the item.
         ['sink*'] = function(lines)
             local key = lines[1]
             if key == 'ctrl-q' or key == 'ctrl-l' then
@@ -3232,7 +3304,7 @@ local function diagnostics(from_resume, opts)
                 local loclist = key == 'ctrl-l'
                 local selected_diags = {}
                 for i = 2, #lines do
-                    local idx = tonumber(lines[i]:match('^(%d+)\t'))
+                    local idx = tonumber(lines[i])
                     if idx then
                         table.insert(selected_diags, diags[idx])
                     end
@@ -3248,18 +3320,14 @@ local function diagnostics(from_resume, opts)
                 -- ENTER/CTRL-X/CTRL-V/CTRL-T
                 local action = open_file_keymaps[key]
                 for i = 2, #lines do
-                    local idx = tonumber(lines[i]:match('^(%d+)\t'))
+                    local idx = tonumber(lines[i])
                     if idx then
                         if action ~= 'edit' then
                             vim.cmd(action)
                         end
                         local diag = diags[idx]
                         local bufnr = diag.bufnr
-                        if bufnr and vim.api.nvim_buf_is_loaded(bufnr) then
-                            vim.cmd('buffer! ' .. bufnr)
-                        else
-                            vim.cmd('edit! ' .. vim.fn.fnameescape(vim.fn.bufname(bufnr)))
-                        end
+                        vim.cmd('hide buffer ' .. bufnr)
                         vim.api.nvim_win_set_cursor(0, { diag.lnum + 1, diag.col })
                         vim.cmd('normal! zvzz')
                     end
@@ -3273,6 +3341,8 @@ local function diagnostics(from_resume, opts)
             '--highlight-line',
             '--with-nth',
             '5..',
+            '--accept-nth',
+            '1',
             '--prompt',
             title .. '> ',
             '--header',
@@ -3363,6 +3433,7 @@ end
 ---@return string|nil
 local function get_git_root(dir)
     local buftype = vim.bo.buftype
+
     if not dir then
         local path
         if buftype == '' then
@@ -3377,17 +3448,23 @@ local function get_git_root(dir)
             return nil
         end
         -- Extract everything before ".git"
-        dir = path:match('^(.-)[/\\]%.git[/\\]?.*$') or path
+        dir = path:match('^(.-)[/\\]%.git[/\\]')
+            or path:match('^(.-)[/\\]%.git$')
+            or path
         -- Remove "fugitive://" from the beginning
         dir = dir:gsub('^fugitive://', '')
     end
+
     local cmd = { 'git', '-C', dir, 'rev-parse', '--show-toplevel' }
     local obj = vim.system(cmd):wait()
+
     if obj.code ~= 0 then
         system_on_error(obj.stderr, obj.stdout)
         return nil
     end
-    return obj.stdout:gsub('\n$', '')
+
+    local root_dir = obj.stdout:gsub('\n$', '')
+    return root_dir
 end
 
 --------------------------------------------------------------------------------
@@ -3404,9 +3481,10 @@ local function git_files(from_resume)
     local escaped_git_root = shellescape(git_root)
 
     local arg = (vim.env.GIT_DIR == vim.env.HOME .. '/dotfiles') and 'dot' or ''
-    local git_cmd = 'ls-gitfiles ' .. arg .. ' | ' .. dressup_cmd('ls_gitfiles')
+    local git_cmd = 'ls-gitfiles ' .. arg .. ' | ' .. format_entries_cmd('ls_gitfiles')
 
     local spec = {
+        dir = git_root,
         ['sink*'] = files_sink,
         options = get_fzf_opts(from_resume, {
             '--delimiter',
@@ -3416,17 +3494,17 @@ local function git_files(from_resume)
             '--prompt',
             'Git Files> ',
             '--expect',
-            expect_keys({ include_defaults = true }),
+            expect_keys(),
             '--preview',
-            'line={} \
+            'line={}; \
             if [[ "${line:1:2}" =~ D ]]; then \
-                if git -C ' .. escaped_git_root .. ' show HEAD:{3} | file - | grep -q text; then \
-                    git -C ' .. escaped_git_root .. ' show HEAD:{3} | bat --color=always --style=numbers \
+                if git -C ' .. escaped_git_root .. ' show HEAD:{2} | file - | grep -q text; then \
+                    git -C ' .. escaped_git_root .. ' show HEAD:{2} | bat --color=always --style=numbers; \
                 else \
-                    echo "No preview for this deleted file" \
-                fi \
+                    echo "No preview for this deleted file"; \
+                fi; \
             else \
-                ' .. fzf_previewer .. ' {3} \
+                ' .. fzf_previewer .. ' {3}; \
             fi \
             ',
             '--accept-nth',
@@ -3466,20 +3544,20 @@ local function git_status(from_resume)
     fzf_ctx.origin_git_root = root_dir
     local escaped_root_dir = shellescape(root_dir)
 
-    -- Fzf entry is [<staged><unstaged>] <git status text>\t<filename> with \t as delimiter.
+    -- Fzf entry is [<staged><unstaged>] <git status text>\t<filename>[\t<old_path>] with \t as delimiter.
     -- {1} is displayed in fzf and it could be one of
     -- 1. [ M] file1
     -- 2. [MM] file2
     -- 3. [R ] oldfile -> newfile
     -- 4. [??] newfile
 
-    local git_status_cmd = 'git -C ' .. escaped_root_dir .. ' -c colors.status=false --no-optional-locks status --porcelain=v1'
+    local git_status_cmd = 'git -C ' .. escaped_root_dir .. ' -c colors.status=false --no-optional-locks status --porcelain=v1 -z'
 
     if vim.env.GIT_DIR == vim.env.HOME .. '/dotfiles' then
         git_status_cmd = git_status_cmd .. ' -uall ' .. shellescape(vim.env.XDG_CONFIG_HOME)
     end
 
-    git_status_cmd = git_status_cmd .. ' | ' .. dressup_cmd('git_status')
+    git_status_cmd = git_status_cmd .. ' | ' .. format_entries_cmd('git_status')
 
     local spec = {
         options = get_fzf_opts(from_resume, {
@@ -3498,43 +3576,51 @@ local function git_status(from_resume)
             --   file: git diff --no-index /dev/null <file>
             -- 2) Unstaged: git diff <file>
             -- 3) Staged: git diff --staged <file>
-            'git_status=$(git -C ' .. escaped_root_dir .. ' status -s -uall -- {2}) \
-            if (echo $git_status | grep "^??") &>/dev/null; then \
-                if [[ -d {2} ]]; then \
-                    tree -C {2} \
+            'root=' .. escaped_root_dir .. '; \
+            file={s2}; old_path={s3}; \
+            git_status=$(git --literal-pathspecs -C "$root" status -s -uall -- "$file"); \
+            if [[ $git_status == "?? "* ]]; then \
+                if [[ -d "$root/$file" ]]; then \
+                    tree -C -- "$root/$file"; \
                 else \
-                    git -C ' .. escaped_root_dir .. ' diff --no-index -- /dev/null {2} | ' .. diff_pager .. ' \
-                fi \
+                    git -C "$root" diff --no-index -- /dev/null "$file" | ' .. diff_pager .. '; \
+                fi; \
             else \
-                diff_output=$(git -C ' .. escaped_root_dir .. ' diff -- {2}) \
+                diff_output=$(git --literal-pathspecs -C "$root" diff -- "$file"); \
                 if [[ -n $diff_output ]]; then \
-                    echo $diff_output | ' .. diff_pager .. ' \
+                    printf "%s\\n" "$diff_output" | ' .. diff_pager .. '; \
                 else \
-                    git -C ' .. escaped_root_dir .. ' diff --staged -- {2} | ' .. diff_pager .. ' \
-                fi \
+                    git --literal-pathspecs -C "$root" diff --staged -- "$file" ${old_path:+"$old_path"} | ' .. diff_pager .. '; \
+                fi; \
             fi',
             '--bind',
             make_label_bind('{1}'),
             '--bind',
             "ctrl-l:execute-silent( \
-                git -C " .. escaped_root_dir .. " add {+2} > /dev/null \
+                git --literal-pathspecs -C " .. escaped_root_dir .. " add -- {+s2} > /dev/null \
             )+reload(" ..
                 git_status_cmd .. " \
             )",
             '--bind',
             "ctrl-h:execute-silent( \
-                git -C " .. escaped_root_dir .. " reset {+2} > /dev/null \
+                while IFS=$'\\t' read -r _ file old_path; do \
+                    git --literal-pathspecs -C " .. escaped_root_dir .. " reset -- \"$file\" ${old_path:+\"$old_path\"} > /dev/null; \
+                done < {+f} \
             )+reload(" ..
                 git_status_cmd .. " \
             )",
             '--bind',
             "ctrl-alt-r:execute-silent( \
                 cat {+f} | \
-                while IFS=$'\''\t'\'' read -r left file; do \
-                    case \"$left\" in \
-                        \"[??]\"*) git -C " .. escaped_root_dir .. " clean -f -- \"$file\" ;; \
-                        *)         git -C " .. escaped_root_dir .. " checkout HEAD -- \"$file\" ;; \
-                    esac \
+                while IFS=$'\\t' read -r left file old_path; do \
+                    if [[ -n \"$old_path\" ]]; then \
+                        git --literal-pathspecs -C " .. escaped_root_dir .. " restore --staged --worktree -- \"$old_path\" \"$file\"; \
+                    else \
+                        case \"$left\" in \
+                            \"[??]\"*) git --literal-pathspecs -C " .. escaped_root_dir .. " clean -f -- \"$file\" ;; \
+                            *)         git --literal-pathspecs -C " .. escaped_root_dir .. " restore --source=HEAD --staged --worktree -- \"$file\" ;; \
+                        esac; \
+                    fi; \
                 done \
             )+reload(" ..
                 git_status_cmd .. " \
@@ -3561,7 +3647,7 @@ local function copy_items(items, sep)
     sep = sep or ' '
     local text = table.concat(items, sep)
 
-    local clipboard = vim.opt.clipboard:get()
+    local clipboard = vim.split(vim.o.clipboard, ',', { plain = true, trimempty = true })
 
     local reg = vim.tbl_contains(clipboard, 'unnamedplus') and [[+]]
         or vim.tbl_contains(clipboard, 'unnamed') and [[*]]
@@ -3611,17 +3697,40 @@ local function git_branches(from_resume)
                     notify.warn('[FZF] Multi-select not supported for checkout')
                     return
                 end
-                local cmd = { 'git', '-C', root_dir, 'switch' }
-                local branch = lines[2]:match('[^ ]+')
-                -- Do nothing of the selected branch is the currently active
-                if branch:find('%*') ~= nil then
+
+                local entry = lines[2]
+                if not entry then
+                    return
+                end
+
+                if entry:sub(1, 1) == '*' then
                     notify.info('[FZF] This branch is already the active one')
                     return
                 end
-                if branch:find('^remotes/') then
-                    branch = branch:match('remotes/.-/(.-)$')
+
+                local branch = entry:match('^%s*(%S+)')
+                if not branch then
+                    return
                 end
-                table.insert(cmd, branch)
+
+                local ref_result = vim.system({
+                    'git', '-C', root_dir, 'rev-parse',
+                    '--symbolic-full-name', '--verify', '--end-of-options', branch
+                }, { text = true }):wait()
+
+                local ref = vim.trim(ref_result.stdout or '')
+                local local_branch = ref:match('^refs/heads/(.+)$')
+                local cmd = { 'git', '-C', root_dir, 'switch' }
+
+                if local_branch then
+                    vim.list_extend(cmd, { '--', local_branch })
+                elseif vim.startswith(ref, 'refs/remotes/') then
+                    vim.list_extend(cmd, { '--track', '--', ref })
+                else
+                    notify.warn('[FZF] Unable to resolve branch: ' .. branch)
+                    return
+                end
+
                 notify.info('Switching to ' .. branch .. ' branch...')
                 vim.system(cmd, { text = true }, function(obj)
                     if obj.code ~= 0 then
@@ -3719,15 +3828,19 @@ local function get_preview_cmd_git_commits(root_dir, range)
         preview_cmd = preview_cmd .. " | awk '/commit {2}/ {flag=1;print;next} /^[^ ]*commit/{flag=0} flag' "
     else
         -- Use an orderfile for "git show -O" to display the current file's commits first
-        local orderfile = vim.fs.joinpath(vim.fn.stdpath('cache'), 'fzf-commit-order')
+        local cache_dir = vim.fn.stdpath('cache')
+        vim.fn.mkdir(cache_dir, 'p')
+        local orderfile = vim.fs.joinpath(cache_dir, 'fzf-commit-order')
         local file = assert(io.open(orderfile, 'w'))
         file:write(bufname:sub(#root_dir + 2))
         file:close()
 
         local escaped_orderfile = shellescape(orderfile)
 
-        -- Extract the hash commit and use git show to preview it
-        preview_cmd = 'grep -o "[a-f0-9]\\{7,\\}" <<< {1} | head -n 1 | xargs git -C ' .. escaped_root_dir .. ' show --color=always --format=format: -O' .. escaped_orderfile
+        -- The second field contains the commit hash.
+        preview_cmd = 'git -C ' .. escaped_root_dir
+            .. ' show --diff-merges=first-parent --color=always --format=format: -O'
+            .. escaped_orderfile .. ' {2} --'
     end
 
     return preview_cmd .. ' | ' .. diff_pager
@@ -3758,6 +3871,7 @@ local function checkout_commit(hash)
                 notify.error({ obj.stderr, obj.stdout })
             else
                 notify.info(obj.stdout)
+                vim.cmd('checktime')
                 notify.info('Successfully checkout commit ' .. hash)
             end
         end
@@ -3786,7 +3900,13 @@ local function git_commits_sink(lines)
             notify.warn('To checkout a commit, select only one and do not choose multiple.')
             return
         end
-        checkout_commit(lines[2])
+
+        local hash = lines[2]
+        if not hash then
+            return
+        end
+
+        checkout_commit(hash)
     end
 end
 
@@ -3845,7 +3965,7 @@ local function git_commits(from_resume, branch)
             )',
             '--bind',
             "alt-f:execute-silent( \
-                awk 'match($0, /[a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9]*/) { print substr($0, RSTART, RLENGTH) }' {+f} > " .. selected_commits_file .. "; " ..
+                printf '%s\\n' {+2} > " .. selected_commits_file .. "; " ..
                 remote_call('switches.tree_files') .. " \
             )+abort",
         }),
@@ -4053,10 +4173,15 @@ local function git_stash(from_resume)
                         -- Extract the stash name , e.g., stash@{1}
                         local name = lines[2]:match('^(%S+):')
                         vim.system({ 'git', '-C', root_dir, 'stash', 'apply', name }, { text = true }, function(obj)
+                            vim.schedule(function()
+                                vim.cmd('checktime')
+                            end)
+
                             if obj.code ~= 0 then
                                 notify.error({ obj.stderr, obj.stdout })
                                 return
                             end
+
                             local output = obj.stdout or ''
                             notify.info(output)
                         end)
@@ -4070,10 +4195,15 @@ local function git_stash(from_resume)
                     if input and input:lower() == 'y' then
                         local name = lines[2]:match('^(%S+):')
                         vim.system({ 'git', '-C', root_dir, 'stash', 'pop', name }, { text = true }, function(obj)
+                            vim.schedule(function()
+                                vim.cmd('checktime')
+                            end)
+
                             if obj.code ~= 0 then
                                 notify.error({ obj.stderr, obj.stdout })
                                 return
                             end
+
                             local output = obj.stdout or ''
                             notify.info(output)
                         end)
@@ -4132,26 +4262,18 @@ local function git_worktrees(from_resume)
     fzf_ctx.origin_git_root = root_dir
     local escaped_root_dir = shellescape(root_dir)
 
-    local git_cmd = 'git -C ' .. escaped_root_dir .. ' worktree list'
+    local git_cmd = 'git -C ' .. escaped_root_dir .. ' worktree list --porcelain -z | '
+        .. format_entries_cmd('git_worktrees')
 
     local spec = {
         ['sink*'] = function(lines)
             local key = lines[1]
 
-            if #lines > 2 then
+            if #lines ~= 2 then
                 return
             end
 
-            local worktree = lines[2]
-            local path = worktree:match('^(.-)%s+%x+%s+%[[^%]]+%]$') -- [branch] worktree
-                or worktree:match('^(.-)%s+%x+%s+%([^)]*%)$') -- (detached HEAD)
-
-            if not path then
-                notify.warn('[FZF] Unable to parse selected worktree')
-                return
-            end
-
-            path = vim.trim(path)
+            local path = lines[2]
 
             if key == '' then
                 -- ENTER to cd to the path
@@ -4173,6 +4295,12 @@ local function git_worktrees(from_resume)
             end
         end,
         options = get_fzf_opts(from_resume, {
+            '--delimiter',
+            '\t',
+            '--with-nth',
+            '3',
+            '--accept-nth',
+            '1',
             '--prompt',
             'Git Worktrees> ',
             '--header',
@@ -4184,24 +4312,22 @@ local function git_worktrees(from_resume)
                 include_defaults = false,
             }),
             '--preview',
-            "git -c color.status=always -C {1} status --short --branch; \
+            "git -c color.status=always -C {s1} status --short --branch; \
             echo; \
-            git -C {1} log --oneline --graph --date=short --color=always --pretty='format:%C(auto)%cd %h%d %s' {2} -- \
+            git -C {s1} log --oneline --graph --date=short --color=always --pretty='format:%C(auto)%cd %h%d %s' {2} -- \
             ",
             '--preview-window',
             'down,60%',
             '--bind',
-            make_label_bind('{}'),
+            make_label_bind('{3}'),
             '--bind',
             'ctrl-/:change-preview-window(right,60%|hidden|)',
             '--bind',
             "alt-bs:execute-silent( \
-                for worktree in {+1}; do \
-                    git -C " .. escaped_root_dir .. " worktree remove \"$worktree\" \
+                for worktree in {+s1}; do \
+                    git -C " .. escaped_root_dir .. " worktree remove -- \"$worktree\"; \
                 done \
-            )+reload( \
-                git -C " .. escaped_root_dir .. " worktree list \
-            )",
+            )+reload(" .. git_cmd .. ")",
         })
     }
 
@@ -4235,12 +4361,15 @@ local function git_tags(from_resume)
                 prompt = 'Checkout tag ' .. tag .. '? (y/N)',
             }, function(input)
                 if input and input:lower() == 'y' then
-                    local obj = vim.system({ 'git', '-C', root_dir, 'checkout', tag }):wait()
+                    local obj = vim.system({
+                        'git', '-C', root_dir, 'switch', '--detach', 'refs/tags/' .. tag,
+                    }):wait()
                     if obj.code ~= 0 then
                         notify.error({ obj.stderr, obj.stdout })
                         return
                     end
                     notify.info(obj.stdout)
+                    vim.cmd('checktime')
                     notify.info('Successfully checkout tag ' .. tag)
                 end
             end)
@@ -4252,7 +4381,7 @@ local function git_tags(from_resume)
             '--header',
             ':: ALT-O (open in browser), ALT-R (toggle raw)',
             '--preview',
-            'git -C ' .. escaped_root_dir .. ' show --color=always {} | ' .. diff_pager,
+            'git -C ' .. escaped_root_dir .. ' show --color=always refs/tags/{} -- | ' .. diff_pager,
             '--bind',
             make_label_bind('{}'),
             '--bind',
@@ -4646,6 +4775,8 @@ local function buffer_tags(from_resume)
         return
     end
 
+    local escaped_filename = shellescape(filename)
+
     local spec = {
         ['sink*'] = function(lines)
             local key = lines[1]
@@ -4697,11 +4828,11 @@ local function buffer_tags(from_resume)
             '--header',
             ':: CTRL-Q (send to quickfix), CTRL-L (send to loclist)',
             '--preview',
-            bat_prefix .. ' --highlight-line {2} -- ' .. filename,
+            bat_prefix .. ' --highlight-line {2} -- ' .. escaped_filename,
             '--preview-window',
             '+{2}-/2',
             '--bind',
-            make_label_bind(tildefy_home(filename .. ':{2} \\({1}\\)')),
+            make_label_bind(tildefy_home(escaped_filename .. ':{2} \\({1}\\)')),
         }),
     }
 
@@ -4831,7 +4962,7 @@ local function select(items, opts, on_choice)
             'hidden',
             '--bind',
             'ctrl-/:ignore',
-        }),
+        }, false),
         exit = function(code)
             -- fzf.vim skips sink* for exit codes >= 2, so report cancellation here
             if code >= 2 then
@@ -4847,8 +4978,9 @@ local function select(items, opts, on_choice)
         local format_item = opts.format_item or tostring
         local kind = opts.kind
         local entries = {}
+
         for i, item in ipairs(items) do
-            local formatted_item = format_item(item)
+            local formatted_item = format_item(item):gsub('[\r\n]+', ' ')
             if kind == 'codeaction' then
                 local client = vim.lsp.get_client_by_id(item.ctx.client_id)
                 if client then
@@ -4861,6 +4993,7 @@ local function select(items, opts, on_choice)
                 formatted_item
             )
         end
+
         return entries
     end
 
@@ -4948,11 +5081,11 @@ local function tree_files(from_resume)
     local cmd = " \
         printf '%s\n' " .. commits_str .. " | \
         while IFS= read -r treeish; do \
-            git -C " .. escaped_git_root .. " diff-tree --root --no-commit-id --name-only \"$treeish\" -r; \
+            git -C " .. escaped_git_root .. " -c core.quotePath=false diff-tree --root --diff-merges=first-parent --no-commit-id --name-only \"$treeish\" -r; \
         done | sort -u | \
         while IFS= read -r relpath; do \
             printf '%s\t%s\n' \"$relpath\" " .. escaped_git_root .. "/\"$relpath\" \
-        done | " .. dressup_cmd('git_lsfiles_fullname') .. " \
+        done | " .. format_entries_cmd('git_lsfiles_fullname') .. " \
     "
 
     local spec = {
@@ -4969,18 +5102,18 @@ local function tree_files(from_resume)
             '--header',
             ':: ALT-O (open in browser)',
             '--expect',
-            expect_keys({ include_defaults = true }),
+            expect_keys(),
             '--preview',
             " \
             diff_output=$( \
-                git -C " .. escaped_git_root ..
-                " -c core.quotePath=false diff --no-ext-diff --color=always -- {3} | " ..
-                diff_pager .. " \
-            ) \
+                git --literal-pathspecs -C " .. escaped_git_root
+                    .. " -c core.quotePath=false diff --no-ext-diff --color=always -- {3} | "
+                    .. diff_pager .. " \
+            ); \
             if [[ -n $diff_output ]]; then \
-                printf '%s\n' \"$diff_output\" \
+                printf '%s\\n' \"$diff_output\"; \
             else \
-                " .. fzf_previewer .. " {3} \
+                " .. fzf_previewer .. " {3}; \
             fi \
             ",
             '--bind',

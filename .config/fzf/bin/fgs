@@ -14,12 +14,11 @@
 # ENTER: open files in $EDITOR
 
 __fda=${BASH_SOURCE[0]}
+[[ $__fda == /* ]] || __fda=$PWD/$__fda
 
 git=(git)
-git_status=(
-    status
-    -s
-)
+status_args=()
+
 # Handle my dotfile bare repo
 if [[ $PWD == $HOME/.config || $PWD == $HOME/.config/* && $PWD != $HOME/.config/nvim/pack* ]]; then
     git+=(
@@ -27,44 +26,72 @@ if [[ $PWD == $HOME/.config || $PWD == $HOME/.config/* && $PWD != $HOME/.config/
         --work-tree="$HOME"
     )
     # For my dotfile bare repo with set "showUntrackedFiles = no", show untracked files in ~/.config
-    git_status+=(
-        -uall
-        "$XDG_CONFIG_HOME"
-    )
+    status_args+=(-uall -- "$XDG_CONFIG_HOME")
 fi
 
-# Entries listed by 'git status -s' look like this:
-# [R ] original/path/for/a/file -> new/path/for/the/file
-# This cleaner extracts the file path
-# 1. remove indicators
-# 2. remove original path for rename case
-# 3. remove surrounding quotes
-cleaner=(
-    sed '
-    s/^.*]  //;
-    s/.* -> //;
-    s/^"//;
-    s/"$//
-    '
-)
+# Porcelain paths are relative to the repository root.
+root=$("${git[@]}" rev-parse --show-toplevel) || exit 1
+git+=(-C "$root" --literal-pathspecs)
+
+list_entries() {
+    local record xy file old_path display
+
+    "${git[@]}" status --porcelain=v1 -z "${status_args[@]}" |
+    while IFS= read -r -d '' record; do
+        xy=${record:0:2}
+        file=${record:3}
+        old_path=
+        display=$file
+
+        # With porcelain -z, a rename or copy lists the destination first, then the source.
+        if [[ $xy == *[RC]* ]]; then
+            IFS= read -r -d '' old_path || break
+            display="$old_path -> $file"
+        fi
+
+        # fzf rows use tabs between fields and newlines between entries.
+        if [[ -z $file || $file == *[$'\t\r\n']* || $old_path == *[$'\t\r\n']* ]]; then
+            continue
+        fi
+
+        # fzf displays field 1 and uses field 2 as the target path.
+        # A staged rename includes the old path in field 3 for unstage and reset.
+        printf '[\033[32m%s\033[0m\033[31m%s\033[0m]  %s\t%s' \
+            "${xy:0:1}" "${xy:1:1}" "$display" "$file"
+        if [[ ${xy:0:1} == R ]]; then
+            printf '\t%s' "$old_path"
+        fi
+        printf '\n'
+    done
+}
+
+# Use the same list generator for the initial load and fzf reloads.
+if [[ ${1-} == --list ]]; then
+    list_entries
+    exit $?
+fi
 
 delta=(
     delta
     --width
     "${FZF_PREVIEW_COLUMNS:-$COLUMNS}"
     --file-style omit
-    "${DELTA_OPTS}"
 )
 
-# This script file is also used for fzf preview by passing in the current entry
-if [[ $# -eq 1 ]]; then
-    file=$(echo "$1" | "${cleaner[@]}")
+if [[ -n ${DELTA_OPTS:-} ]]; then
+    delta+=("$DELTA_OPTS")
+fi
+
+# This script file is also used for fzf preview by passing in the current entry.
+# Preview receives the raw path from fzf field 2.
+if [[ ${1-} == --preview ]]; then
+    file=$2
     if "${git[@]}" status -s -uall -- "$file" | grep '^??'; then
         # (1). Untracked file or folder
         # folder: list contents of the folder by tree
         # file: diff with /dev/null <file>
-        if [[ -d $file ]]; then
-            tree -C "$file"
+        if [[ -d $root/$file ]]; then
+            tree -C -- "$root/$file"
         else
             "${git[@]}" diff --color=always --no-index -- /dev/null "$file" | "${delta[@]}"
         fi
@@ -73,7 +100,7 @@ if [[ $# -eq 1 ]]; then
         # (3). Staged: git diff --staged <file>
         diff_output=$("${git[@]}" diff -- "$file")
         if [[ -n $diff_output ]]; then
-            echo "$diff_output" | "${delta[@]}"
+            printf '%s\n' "$diff_output" | "${delta[@]}"
         else
             "${git[@]}" diff --staged -- "$file" | "${delta[@]}"
         fi
@@ -81,64 +108,52 @@ if [[ $# -eq 1 ]]; then
     exit 0
 fi
 
-git_status_cmd=(
-    "${git[@]}"
-    -c color.status=always
-    -c status.relativePaths=true
-    -c core.quotePath=false
-    "${git_status[@]}"
-)
+printf -v self '%q' "$__fda"
+printf -v root_str '%q' "$root"
+reload_cmd="$self --list"
 
-# Surround the two-letter status code with square bracket
-sed_regex='s/^(..[^[:space:]]*|[^[:space:]]*[[:space:]]?)[[:space:]]+(.*)$/[\1]  \2/'
+git_str="$(printf '%q ' "${git[@]}")"
+read -r -a editor <<< "${EDITOR:-vi}"
+editor_str="$(printf '%q ' "${editor[@]}")"
 
-reload_cmd="$(
-    printf '%q ' "${git_status_cmd[@]}"
-)"
-reload_cmd+=" | sed -E '$sed_regex'"
-
-git_str="$(
-    printf '%q ' "${git[@]}"
-)"
-
-cleaner_str="$(
-    printf '%q ' "${cleaner[@]}"
-)"
-
-"${git_status_cmd[@]}" |
-sed -E "$sed_regex" |
+list_entries |
 fzf \
+--with-shell 'bash -c' \
 --ansi \
+--multi \
 --exit-0 \
---preview "$__fda {}" \
+--delimiter '\t' \
+--with-nth 1 \
+--preview "$self --preview {s2}" \
 --preview-window down,60% \
 --prompt="Git Status> " \
 --bind "ctrl-/:change-preview-window(right,60%|hidden|)+refresh-preview" \
 --bind "ctrl-l:execute-silent(
-    printf '%s\n' {+} | $cleaner_str | xargs -r $git_str add --
+    $git_str add -- {+s2}
 )+reload($reload_cmd)" \
 --bind "ctrl-h:execute-silent(
-    printf '%s\n' {+} | $cleaner_str | xargs -r $git_str reset -- >/dev/null
+    while IFS=\$'\t' read -r _ file old_path; do
+        $git_str reset -- \"\$file\" \${old_path:+\"\$old_path\"} >/dev/null
+    done < {+f}
 )+reload($reload_cmd)" \
 --bind "ctrl-alt-r:execute-silent(
-    printf '%s\n' {+} |
-    $cleaner_str |
-    while IFS= read -r file; do
-        # For untracked file
-        if $git_str status -s -uall -- \"\$file\" | grep -q '^??'; then
+    while IFS=\$'\t' read -r left file old_path; do
+        if [[ \$left == '[??]'* ]]; then
             $git_str clean -f -- \"\$file\"
-        # For tracked file
         else
-            $git_str checkout HEAD -- \"\$file\"
+            $git_str restore --source=HEAD --staged --worktree -- \"\$file\" \${old_path:+\"\$old_path\"}
         fi
-    done
+    done < {+f}
 )+reload($reload_cmd)" \
 --bind "enter:execute(
-    printf '%s\n' {+} |
-    $cleaner_str |
-    xargs -r $EDITOR
+    root=$root_str
+    files=()
+    for file in {+s2}; do
+        files+=(\"\$root/\$file\")
+    done
+    $editor_str -- \"\${files[@]}\"
 )+abort" \
---header ":: CTRL-H (unstaged), CTRL-L (staged), CTRL-ALT-R (reset), ENTER (open)"
+--header ":: CTRL-H (unstage), CTRL-L (stage), CTRL-ALT-R (reset), ENTER (open)"
 
 printf "\nCurrent Git Status:\n"
-"${git[@]}" "${git_status[@]}"
+"${git[@]}" status -s "${status_args[@]}"

@@ -83,9 +83,10 @@ if [[ -n ${DELTA_OPTS:-} ]]; then
 fi
 
 # This script file is also used for fzf preview by passing in the current entry.
-# Preview receives the raw path from fzf field 2.
+# Preview receives the path from fzf field 2 and the optional old path from field 3.
 if [[ ${1-} == --preview ]]; then
     file=$2
+    old_path=${3-}
     if "${git[@]}" status -s -uall -- "$file" | grep '^??'; then
         # (1). Untracked file or folder
         # folder: list contents of the folder by tree
@@ -102,7 +103,7 @@ if [[ ${1-} == --preview ]]; then
         if [[ -n $diff_output ]]; then
             printf '%s\n' "$diff_output" | "${delta[@]}"
         else
-            "${git[@]}" diff --staged -- "$file" | "${delta[@]}"
+            "${git[@]}" diff --staged -- "$file" ${old_path:+"$old_path"} | "${delta[@]}"
         fi
     fi
     exit 0
@@ -124,7 +125,7 @@ fzf \
 --exit-0 \
 --delimiter '\t' \
 --with-nth 1 \
---preview "$self --preview {s2}" \
+--preview "$self --preview {s2} {s3}" \
 --preview-window down,60% \
 --prompt="Git Status> " \
 --bind "ctrl-/:change-preview-window(right,60%|hidden|)+refresh-preview" \

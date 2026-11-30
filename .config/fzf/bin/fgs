@@ -117,6 +117,14 @@ git_str="$(printf '%q ' "${git[@]}")"
 read -r -a editor <<< "${EDITOR:-vi}"
 editor_str="$(printf '%q ' "${editor[@]}")"
 
+# Build absolute path arguments from the selected rows' path field
+files_cmd="
+    root=$root_str
+    files=()
+    for file in {+s2}; do
+        files+=(\"\$root/\$file\")
+    done"
+
 list_entries |
 fzf \
 --with-shell 'bash -c' \
@@ -146,14 +154,10 @@ fzf \
         fi
     done < {+f}
 )+reload($reload_cmd)" \
---bind "enter:execute(
-    root=$root_str
-    files=()
-    for file in {+s2}; do
-        files+=(\"\$root/\$file\")
-    done
-    $editor_str -- \"\${files[@]}\"
-)+abort" \
+--bind "ctrl-o:execute($files_cmd; open -- \"\${files[@]}\")" \
+--bind "ctrl-e:execute($files_cmd; $editor_str -- \"\${files[@]}\")" \
+--bind "ctrl-y:execute-silent($files_cmd; printf '%s\n' \"\${files[@]}\" | pbcopy)" \
+--bind "enter:execute($files_cmd; $editor_str -- \"\${files[@]}\")+abort" \
 --header ":: CTRL-H (unstage), CTRL-L (stage), CTRL-ALT-R (reset), ENTER (open)"
 
 printf "\nCurrent Git Status:\n"

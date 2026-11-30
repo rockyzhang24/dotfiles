@@ -14,13 +14,13 @@ else
     query=$1
 fi
 
-header=":: CTRL-O (Open in default application), ENTER (Open in EDITOR)"
+header=":: CTRL-O (Open in default application), CTRL-V / ENTER (Open in EDITOR)"
 
 while IFS= read -r file; do
     files+=("$file")
 done < <(
     fd --hidden --follow --type f '.*' "$path" |
-    fzf --query="$query" --exit-0 --prompt="Open> " --header "$header"
+    fzf --query="$query" --exit-0 --prompt="Open> " --header "$header" --bind 'ctrl-v:accept'
 )
 
 if [[ ${#files[@]} -gt 0 ]]; then

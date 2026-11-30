@@ -11,19 +11,21 @@ set -euo pipefail
 API_BASE="https://www.toptal.com/developers/gitignore/api"
 
 fetch_list() {
-    command curl -sL "$API_BASE/list"
+    command curl -fsSL "$API_BASE/list"
 }
 
 fetch_gitignore() {
     local langs="$1"
-    command curl -sL "$API_BASE/$langs"
+    command curl -fsSL "$API_BASE/$langs"
 }
 
 if  [ "$#" -eq 0 ]; then
+    # Stop before opening fzf if the template list cannot be fetched.
+    list=$(fetch_list)
     IFS+=","
-    for item in $(fetch_list); do
+    for item in $list; do
         echo "$item"
-    done | fzf --multi --ansi --prompt="GitIgnore> " --preview "command curl -sL $API_BASE/{} | bat -p -l gitignore --color=always" | paste -s -d "," - |
+    done | fzf --multi --ansi --prompt="GitIgnore> " --preview "command curl -fsSL $API_BASE/{} | bat -p -l gitignore --color=always" | paste -s -d "," - |
     { read -r result && fetch_gitignore "$result"; }
 else
     IFS=","

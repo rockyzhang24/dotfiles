@@ -5,4 +5,13 @@
 # DESCRIPTION: Fuzzy finder for all refs and checkout the selected ref.
 
 selected=$(bash ~/.config/fzf/fzf-git.sh --run each_ref --no-multi)
-[ -n "$selected" ] && git checkout "$selected"
+
+[[ -n $selected ]] || exit 1
+
+# Match the repository selected by fzf-git.sh
+git_args=()
+if [[ $PWD == "$HOME/.config" || $PWD == "$HOME/.config/"* && $PWD != "$HOME/.config/nvim/pack"* ]]; then
+    git_args+=(--git-dir="$HOME/dotfiles" --work-tree="$HOME")
+fi
+
+git "${git_args[@]}" checkout "$selected"

@@ -4,7 +4,7 @@
 # SYNOPSIS: f [DIR] [FZF ARGS]
 # DESCRIPTION: Make FZF support execution under a certain directory
 
-if [[ $# == 0 ]] || [[ $1 =~ ^--\|^- ]]; then
+if [[ $# == 0 ]] || [[ $1 == -* ]]; then
     fzf "$@"
 else
     pattern="$1"

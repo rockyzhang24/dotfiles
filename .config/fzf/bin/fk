@@ -17,7 +17,7 @@ fi
 opts=(
     --multi
     --header=$':: ENTER (kill), CTRL-R (reload)\n\n'
-    --header-lines=2
+    --header-lines=1
     --preview='echo {}'
     --preview-window='down,30%,wrap'
     --preview-label '[ Process Information ]'

@@ -24,27 +24,27 @@
 #       frg "foo", just given the initial query
 #       frg, launch it directly
 
-# Temp file to store the query when switch to another mode so that the query can
-# be restored when switch back.
-rg_query="/tmp/frg-rg-mode-query"
-fzf_query="/tmp/frg-fzf-mode-query"
-rm -f $rg_query $fzf_query
+# Temp file to store the query when switch to another mode so that the query can be restored when
+# switch back.
+# Keep each frg session's saved queries separate.
+query_dir=$(mktemp -d /tmp/frg.XXXXXXXX) || exit 1
+rg_query="$query_dir/rg"
+fzf_query="$query_dir/fzf"
 
-# Path for the file where all selected entries are saved and they will be fed to
-# the quickfix.
-errorfile_path="$HOME/.local/share/rg"
-[[ ! -e $errorfile_path ]] && mkdir "$errorfile_path"
+# Keep the quickfix input until Neovim exits, then clean up the session files.
+errorfile="$query_dir/frg-errorfile"
+trap 'rm -f -- "$rg_query" "$fzf_query" "$errorfile"; rmdir -- "$query_dir"' EXIT
 
-last_arg=${*: -1}
-if [[ $last_arg =~ "^-" ]]; then
-    initial_query=""
-    extra_opts=$*
-else
-    initial_query="$last_arg"
-    extra_opts="${*%%"$last_arg"}"
+initial_query=''
+extra_opts=("$@")
+if [[ $# -gt 0 && ${!#} != -* ]]; then
+    initial_query=${!#}
+    extra_opts=("${@:1:$#-1}")
 fi
 
-rg_prefix="rg --line-number --column --color=always --smart-case --vimgrep $extra_opts "
+# Quote each rg argument before fzf runs the command through the shell.
+# Separate fields with tabs so paths can contain colons.
+printf -v rg_prefix '%q ' rg --line-number --column --color=always --smart-case --vimgrep --field-match-separator $'\t' "${extra_opts[@]}" --
 
 selections="$(fzf \
     --height 80% \
@@ -55,26 +55,32 @@ selections="$(fzf \
     --bind "change:reload:sleep 0.1; $rg_prefix {q} || true" \
     --bind "alt-m:transform: \
         [[ ! \$FZF_PROMPT =~ FZF ]] && { \
-            echo \"unbind(change)+change-prompt(2. FZF> )+enable-search+transform-query({ echo {q} > $rg_query; cat $fzf_query })\"; \
+            printf '%s\n' \"unbind(change)+change-prompt(2. FZF> )+enable-search+transform-query({ printf %s {q} > $rg_query; cat $fzf_query })\"; \
         } || { \
-            echo \"change-prompt(1. RG> )+disable-search+reload($rg_prefix {q} || true)+rebind(change)+transform-query({ echo {q} > $fzf_query; cat $rg_query })\" \
+            printf '%s\n' \"change-prompt(1. RG> )+disable-search+reload($rg_prefix {q} || true)+rebind(change)+transform-query({ printf %s {q} > $fzf_query; cat $rg_query })\" \
         }" \
-    --bind 'focus:transform-preview-label:echo [ {1}:{2}:{3} ]' \
+    --bind 'focus:transform-preview-label:echo [ {s1}:{2}:{3} ]' \
     --bind 'ctrl-/:change-preview-window(right,60%|hidden|)' \
+    --bind 'ctrl-o:execute(open -- {+s1})' \
+    --bind 'ctrl-e:execute(${EDITOR:-vim} -- {+s1})' \
     --prompt '1. RG> ' \
-    --delimiter : \
+    --delimiter=$'\t' \
     --header ':: ENTER (open selections in vim), ALT-M (toggle FZF mode and RG mode)' \
-    --preview 'bat --color=always --style=numbers,changes --highlight-line {2} -- {1}' \
+    --preview 'bat --color=always --style=numbers,changes --highlight-line {2} -- {s1}' \
     --preview-window 'down,45%,+{2}-/2,nowrap' \
 )"
 
 if [[ -n $selections ]]; then
     cnt=$(echo "$selections" | wc -l)
     if [[ $cnt -eq 1 ]]; then
-        read -r file line <<<"$(echo "$selections" | awk -F: '{print $1, $2}')"
-        nvim "$file" -c "$line"
+        # Split on tabs to keep colons and spaces in the filename.
+        IFS=$'\t' read -r file line _ <<< "$selections"
+        nvim "+$line" -- "$file"
     else
-        echo "$selections" >| "$errorfile_path"/frg-errorfile && nvim -q "$errorfile_path"/frg-errorfile \
+        # Match rg's tab-separated output before Neovim reads the quickfix file.
+        printf '%s\n' "$selections" > "$errorfile" && nvim \
+            --cmd 'lua vim.o.errorformat = "%f\t%l\t%c\t%m"' \
+            -q "$errorfile" \
             -c "copen" \
             -c "bwipeout 1"
     fi

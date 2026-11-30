@@ -33,6 +33,9 @@ done < <( ls-gitfiles 'dot' | fzf \
         fi
     ' \
     --bind='focus:transform-preview-label:echo [ {1} ]' \
+    --bind='ctrl-o:execute(open -t {+s2})' \
+    --bind='ctrl-e:execute(${EDITOR:-vim} {+s2} < /dev/tty > /dev/tty 2>&1)' \
+    --bind='ctrl-y:execute-silent(printf "%s\n" {+s2} | pbcopy)' \
     --accept-nth='{2}'
 )
 

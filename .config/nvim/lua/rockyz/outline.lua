@@ -807,6 +807,7 @@ local postprocess_funcs = {
                 symbol.selectionRange.start.character = symbol.selectionRange.start.character + prefix:len()
             end
         end
+        symbol.name = symbol.name:gsub("%s+$", "")
     end,
 
     ---Prefixes Ruby method names with their receiver and call method

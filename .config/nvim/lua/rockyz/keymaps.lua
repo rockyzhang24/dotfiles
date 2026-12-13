@@ -279,38 +279,38 @@ end, { expr = true })
 
 -- Enhanced Ctrl-G (borrowed from justinmk's config, check justinmk/vim-ug)
 local function ctrl_g()
-    local chunks = {}
-    local is_file = vim.fn.empty(vim.fn.expand('%:p')) == 0
+    local msg = {}
 
     -- Show file info
-    local file_info = vim.trim(vim.fn.execute('norm! 2' .. vim.keycode('<C-g>')))
-    local modified_time = is_file and vim.fn.strftime('%Y-%m-%d %H:%M', vim.fn.getftime(vim.fn.expand('%:p'))) or ''
-    table.insert(chunks, { ('%s  %s\n'):format(file_info:sub(1), modified_time) })
+    local oldmsg = vim.trim(vim.fn.execute('norm! 2' .. vim.keycode('<C-g>')))
+    local ftime = vim.fn.getftime(vim.fn.expand('%:p')) -- -1 if not a file (term://, unwritten, …).
+    local mtime = ftime >= 0 and vim.fn.strftime('%Y-%m-%d %H:%M', ftime) or ''
+    table.insert(msg, { ('%s  %s\n'):format(oldmsg:sub(1), mtime) })
 
     -- Show git branch
-    local git_ref = vim.fn.exists('*FugitiveHead') == 1 and vim.fn['FugitiveHead'](7) or nil
-    if not git_ref or git_ref == '' then -- Not in a git buffer, try CWD
+    local gitref = vim.fn.exists('*FugitiveHead') == 1 and vim.fn['FugitiveHead'](7) or nil
+    if not gitref or gitref == '' then -- Not in a git buffer, try CWD
         local ok, rv = pcall(vim.system, { 'git', 'rev-parse', '--abbrev-ref', 'HEAD' })
-        git_ref = ok and vim.trim(rv:wait().stdout)
+        gitref = ok and vim.trim(rv:wait().stdout)
     end
-    if git_ref and git_ref ~= '' then
-        table.insert(chunks, { ('branch: %s\n'):format(git_ref) })
+    if gitref and gitref ~= '' then
+        table.insert(msg, { ('branch: %s\n'):format(gitref) })
     end
 
     -- Show current directory
     local dirscope, dir = vim.trim(vim.fn.execute('verbose pwd')):match('([^ ]+) ([^ ]+)')
-    table.insert(chunks, { ('cwd: %s %s\n'):format(dirscope, vim.fn.fnamemodify(dir, ':~')) })
+    table.insert(msg, { ('cwd: %s %s\n'):format(dirscope, vim.fn.fnamemodify(dir, ':~')) })
     -- Show current session
-    table.insert(chunks, { ('session: %s\n'):format(#vim.v.this_session > 0 and vim.fn.fnamemodify(vim.v.this_session, ':~') or '?') })
+    table.insert(msg, { ('session: %s\n'):format(#vim.v.this_session > 0 and vim.fn.fnamemodify(vim.v.this_session, ':~') or '?') })
     -- Show process id
-    table.insert(chunks, { ('PID: %s\n'):format(vim.fn.getpid()) })
+    table.insert(msg, { ('PID: %s\n'):format(vim.fn.getpid()) })
     -- Show current context
-    table.insert(chunks, {
+    table.insert(msg, {
         vim.fn.getline(vim.fn.search('\\v^[[:alpha:]$_]', 'bn', 1, 100)),
         'Identifier',
     })
 
-    vim.api.nvim_echo(chunks, false, {})
+    vim.api.nvim_echo(msg, false, {})
 end
 
 vim.keymap.set('n', '<C-g><C-g>', ctrl_g)
@@ -1008,7 +1008,7 @@ nnoremap gA :echo strftime('%Y-%m-%d %H:%M:%S', '<C-r><C-w>')<CR>
 
 " Change directory (from @justinmk)
 nnoremap cd%  <Cmd>lcd %:h<bar>verbose pwd<CR>
-nnoremap cdd  <Cmd>exe 'lcd' luaeval('vim.fs.root(vim.fn.expand("%"), ".git")')<bar>verbose pwd<CR>
+nnoremap cdd  <cmd>exe 'lcd' luaeval('vim.fn.haslocaldir(-1,-1,0) == 1 and vim.fn.getcwd(-1,-1,0) or vim.fs.root(vim.fn.expand("%"), ".git")')<bar>verbose pwd<cr>
 nnoremap cdu  <Cmd>lcd ..<bar>verbose pwd<CR>
 nnoremap cd-  <Cmd>lcd -<bar>verbose pwd<CR>
 

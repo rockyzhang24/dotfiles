@@ -47,7 +47,7 @@ local modules = {
     'mru_win',
     'mru',
     'lf',
-    'leetcode',
+    -- 'leetcode',
     'yank',
     'terminal',
     'ctrl_s_shell',

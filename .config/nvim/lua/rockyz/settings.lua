@@ -81,7 +81,7 @@ vim.o.tabstop = 4
 vim.o.textwidth = 100
 vim.o.timeoutlen = 500
 vim.o.title = true
-vim.cmd([[let &titlestring = (exists('$SSH_TTY') ? 'SSH ' : '') .. '%{fnamemodify(getcwd(),":t")}']])
+vim.cmd([[let &titlestring = (exists('$SSH_CONNECTION') ? 'SSH: ' : '') .. '%{fnamemodify(getcwd(),":t")}']])
 -- Persistent undo. Use 'undodir' to change the undo directory; the default is
 -- ~/.local/share/nvim/undo.
 vim.o.undofile = true

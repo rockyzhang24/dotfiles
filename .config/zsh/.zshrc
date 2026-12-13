@@ -339,3 +339,17 @@ bd() {
     print -u2 "bd: no ancestor directory matching: $1"
     return 1
 }
+
+# Create and enter today's algorithm practice directory
+algo() {
+    local dir="$HOME/oj/$(date +%F)"
+    mkdir -p "$dir" && cd "$dir"
+}
+
+# Remove the current empty directory and move to its parent
+rmd() {
+    local dir
+    dir=$(pwd -P) || return 1
+    [[ "$dir" != "/" ]] || return 1
+    cd -- "${dir%/*}" && rmdir -- "$dir"
+}

@@ -141,14 +141,12 @@ function M.write_entries(source)
                 label = (status_code or string.rep(' ', 4)) .. ' ' .. label
             end
             output_line = label .. '\t' .. relative_path .. '\t' .. full_path
-        elseif source == 'git_lsfiles_fullname' then
-            -- input line: <relative_path>\t<absolute_path>, where
-            --   <relative_path> is the output of `git ls-files --full-name`
-            --   <absolute_path> is <git_root>/<relative_path>
+        elseif source == 'git_tree_files' then
+            -- Input: <relative_path> from git diff-tree
             -- Output: <icon> <relative_path>\t<relative_path>\t<absolute_path>
-            local relative_path, absolute_path = line:match('^([^\t]*)\t([^\t]*)')
-            local ansi_icon = get_ansi_icon(absolute_path)
-            output_line = ansi_icon .. ' ' .. relative_path .. '\t' .. relative_path .. '\t' .. absolute_path
+            -- The working directory is the Git repository root
+            local ansi_icon = get_ansi_icon(line)
+            output_line = ansi_icon .. ' ' .. line .. '\t' .. line .. '\t' .. cwd .. '/' .. line
         else
             -- Preserve lines from unrecognized sources unchanged
             output_line = line

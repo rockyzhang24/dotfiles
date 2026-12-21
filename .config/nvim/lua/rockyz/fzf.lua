@@ -1784,12 +1784,32 @@ local function helptags(from_resume)
             expect_keys(),
             '--header',
             ':: CTRL-V (open in vertical split), CTRL-T (open in new tab)',
+            -- Use a fast literal search for standard help tags to avoid spawning a Neovim process
+            -- for every preview. Fall back to Neovim for complex Ex commands or when the literal
+            -- search fails.
             '--preview',
-            -- This script is taken from fzf.vim/bin/tagpreview.sh
-            'TARGET_LINE="$(nvim -R -i NONE -u NONE -e -m -s {2} -c "set nomagic" -c "silent "{3} -c \'let l=line(".") | new | put =l | print | qa!\')"; \
-            START_LINE="$(( TARGET_LINE - 5 ))"; \
-            (( START_LINE <= 0 )) && START_LINE=1; \
-            END_LINE="$(( START_LINE + FZF_PREVIEW_LINES - 1 ))"; ' .. bat_prefix .. ' --style plain --language VimHelp --highlight-line "${TARGET_LINE}" --line-range="${START_LINE}:${END_LINE}" -- {2}',
+            [=[
+                tag={1}
+                file={2}
+                excmd={3}
+                TARGET_LINE=
+
+                if [[ "$excmd" == "/*${tag}*" ]]; then
+                    match="$(rg --no-config --color=never --no-heading --no-filename \
+                    --line-number --fixed-strings --max-count=1 -- "*$tag*" "$file")"
+                    TARGET_LINE="${match%%:*}"
+                fi
+
+                if [[ -z "$TARGET_LINE" ]]; then
+                    TARGET_LINE="$(nvim -R -i NONE -u NONE -e -m -s "$file" \
+                        -c "set nomagic" -c "silent $excmd" \
+                        -c 'let l=line(".") | new | put =l | print | qa!')"
+                fi
+
+                START_LINE="$(( TARGET_LINE - 5 ))"
+                (( START_LINE <= 0 )) && START_LINE=1
+                END_LINE="$(( START_LINE + FZF_PREVIEW_LINES - 1 ))"
+            ]=] .. bat_prefix .. ' --style plain --language VimHelp --highlight-line "$TARGET_LINE" --line-range="$START_LINE:$END_LINE" -- "$file"',
             '--bind',
             make_label_bind('{4}'),
         }),
@@ -3688,15 +3708,35 @@ local function git_status(from_resume)
     git_status_cmd = git_status_cmd .. ' | ' .. format_entries_cmd('git_status')
 
     local spec = {
+        ['sink*'] = function(lines)
+            local filepaths = {}
+
+            for i = 2, #lines do
+                local filepath = root_dir .. '/' .. lines[i]
+
+                if vim.uv.fs_stat(filepath) then
+                    filepaths[#filepaths + 1] = filepath
+                else
+                    notify.warn('[FZF] File does not exist: ' .. filepath)
+                end
+            end
+
+            open_files(lines[1], filepaths)
+        end,
+
         options = get_fzf_opts(from_resume, {
             '--delimiter',
             '\t',
             '--with-nth',
             '1',
+            '--accept-nth',
+            '2',
+            '--expect',
+            expect_keys(),
             '--prompt',
             'Git Status> ',
             '--header',
-            ':: CTRL-H (unstage), CTRL-L (stage), CTRL-ALT-R (reset)',
+            ':: ENTER (open), CTRL-H (unstage), CTRL-L (stage), CTRL-ALT-R (reset)',
             '--preview',
             -- Untracked files or directories, staged changes, and unstaged changes.
             'root=' .. escaped_root_dir .. '; \
@@ -3729,10 +3769,17 @@ local function git_status(from_resume)
                 git_status_cmd .. " \
             )",
             '--bind',
+            -- Collect all selected paths and unstage them in a single Git invocation.
+            -- Include both paths of staged renames.
             "ctrl-h:execute-silent( \
+                paths=(); \
                 while IFS=$'\\t' read -r _ file old_path; do \
-                    git --literal-pathspecs -C " .. escaped_root_dir .. " reset -- \"$file\" ${old_path:+\"$old_path\"} > /dev/null; \
-                done < {+f} \
+                    [[ -n \"$file\" ]] || continue; \
+                    paths+=(\"$file\" ${old_path:+\"$old_path\"}); \
+                done < {+f}; \
+                if (( ${#paths[@]} > 0 )); then \
+                    git --literal-pathspecs -C " .. escaped_root_dir .. " reset -- \"${paths[@]}\" > /dev/null; \
+                fi \
             )+reload(" ..
                 git_status_cmd .. " \
             )",
@@ -3905,12 +3952,11 @@ local function tree_files(from_resume, commits, root_dir, on_back)
         or 'git -C ' .. escaped_git_root .. ' rev-parse ' .. commits_str
             .. ' | ' .. diff_tree_cmd .. ' --stdin'
 
-    cmd = cmd .. " | sort -u | \
-        while IFS= read -r relpath; do \
-            printf '%s\t%s\n' \"$relpath\" " .. escaped_git_root .. "/\"$relpath\" \
-        done | " .. format_entries_cmd('git_lsfiles_fullname')
+    cmd = cmd .. ' | sort -u | ' .. format_entries_cmd('git_tree_files')
 
     local spec = {
+        dir = root_dir,
+
         ['sink*'] = function(lines)
             if lines[1] == 'alt-b' then
                 vim.schedule(on_back)
@@ -4325,12 +4371,15 @@ local function git_branches(from_resume, state)
             make_label_bind('Branch: $(' .. extract_branch_cmd .. ')'),
             '--bind',
             "alt-bs:execute-silent( \
-                cat {+f} | \
-                awk '$1 != \"*\" { print $1 }' | \
+                awk '$1 != \"*\" {print $1 }' {+f} | \
                 xargs -r git -C " .. escaped_root_dir .. " branch --delete \
-                    )+reload(" ..
-                    git_branch_cmd .. " \
-                )",
+            )+reload( \
+                if [[ \"$FZF_PROMPT\" == *\"[ALL]\"* ]]; then \
+                    " .. git_branch_cmd .. " --all; \
+                else \
+                    " .. git_branch_cmd .. "; \
+                fi \
+            )",
             '--bind',
             'alt-o:execute-silent( \
                 open-giturl branch {} \

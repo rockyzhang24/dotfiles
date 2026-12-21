@@ -5,7 +5,7 @@
       "src": "https://github.com/L3MON4D3/LuaSnip"
     },
     "SchemaStore.nvim": {
-      "rev": "33f83ce6bf28286dcad3283cca304c8104d04420",
+      "rev": "1d0f91de33e3c508cd872129332704a4201d262c",
       "src": "https://github.com/b0o/SchemaStore.nvim"
     },
     "blink.cmp": {
@@ -26,7 +26,7 @@
       "src": "https://github.com/dhananjaylatkar/cscope_maps.nvim"
     },
     "diffs.nvim": {
-      "rev": "ceb2ce26fe65e652201362c0969f95747eaf31ce",
+      "rev": "75b26d8d810c2132d9b43169647e962860058db2",
       "src": "https://github.com/barrettruth/diffs.nvim"
     },
     "eregex.vim": {
@@ -34,7 +34,7 @@
       "src": "https://github.com/othree/eregex.vim"
     },
     "gitsigns.nvim": {
-      "rev": "2f3c87732513b4a849e87936b9d077288167f94b",
+      "rev": "af9d944f1975414b5642cc189fb80af65f04d547",
       "src": "https://github.com/lewis6991/gitsigns.nvim"
     },
     "guh.nvim": {
@@ -62,11 +62,11 @@
       "src": "https://github.com/mfussenegger/nvim-treehopper"
     },
     "nvim-treesitter": {
-      "rev": "194492ac65136f5ad94e1815624cc8c2c59851c1",
+      "rev": "ac130d8d0b6bbcd7e1bb77c350790739557b224b",
       "src": "https://github.com/nvim-treesitter/nvim-treesitter"
     },
     "nvim-treesitter-context": {
-      "rev": "67f432e59ebddc2a65535b81750cb68e73d11e01",
+      "rev": "020b45f4e7ae427bbd1f2379079c13b34319fd3b",
       "src": "https://github.com/nvim-treesitter/nvim-treesitter-context"
     },
     "nvim-treesitter-textobjects": {
@@ -78,8 +78,8 @@
       "src": "https://github.com/windwp/nvim-ts-autotag"
     },
     "nvim-web-devicons": {
-      "rev": "f7a6f1276208888ccea56ffb0f28cf4262b6b3ba",
-      "src": "https://github.com/kyazdani42/nvim-web-devicons"
+      "rev": "a4ae0b8c865d28e45eb364168ec0548cc54ab82b",
+      "src": "https://github.com/nvim-tree/nvim-web-devicons"
     },
     "quick-scope": {
       "rev": "6cee1d9e0b9ac0fbffeb538d4a5ba9f5628fabbc",

@@ -10,21 +10,39 @@ local TRUNCATED_FILENAME_FORMAT = TRUNCATE_PREFIX .. ' %.' .. (MAX_FILENAME_WIDT
 
 local QUICKFIX_LINE_FORMAT = '%s |%5d:%-3d|%s %s'
 
-function M.normalize_item(item)
-    local filename = ''
-    if item.bufnr > 0 then
-        filename = vim.api.nvim_buf_get_name(item.bufnr)
-        if filename == '' then
-            filename = '[No Name]'
-        else
-            local home = vim.env.HOME
-            local home_relative_path = home and vim.fs.relpath(home, filename)
-            filename = home_relative_path and ('~/' .. home_relative_path) or filename
+---@param item table
+---@param files_by_bufnr? table<integer, { bufname: string, filename: string }>
+function M.normalize_item(item, files_by_bufnr)
+    local bufnr = item.bufnr
+    local info = files_by_bufnr and files_by_bufnr[bufnr]
+
+    if not info then
+        local bufname = bufnr > 0 and vim.api.nvim_buf_get_name(bufnr) or ''
+        local filename = bufname
+
+        if bufnr > 0 then
+            if filename == '' then
+                filename = '[No Name]'
+            else
+                local home = vim.env.HOME
+                local home_relative_path = home and vim.fs.relpath(home, filename)
+                filename = home_relative_path and ('~/' .. home_relative_path) or filename
+            end
+
+            if #filename <= MAX_FILENAME_WIDTH then
+                filename = FILENAME_FORMAT:format(filename)
+            else
+                filename = TRUNCATED_FILENAME_FORMAT:format(filename)
+            end
         end
-        if #filename <= MAX_FILENAME_WIDTH then
-            filename = FILENAME_FORMAT:format(filename)
-        else
-            filename = TRUNCATED_FILENAME_FORMAT:format(filename)
+
+        info = {
+            bufname = bufname,
+            filename = filename,
+        }
+
+        if files_by_bufnr then
+            files_by_bufnr[bufnr] = info
         end
     end
 
@@ -33,7 +51,8 @@ function M.normalize_item(item)
 
     -- Is showing end_lnum and end_col in quickfix helpful? I don't think so!
     return {
-        filename = filename,
+        bufname = info.bufname,
+        filename = info.filename,
         lnum = item.lnum or -1,
         col = item.col or -1,
         type = item_type == '' and '' or item_type:sub(1, 1):upper(),
@@ -45,14 +64,18 @@ end
 function M.quickfix_textfunc(info)
     local items
     local lines = {}
+
     if info.quickfix == 1 then
         items = vim.fn.getqflist({ id = info.id, items = 0 }).items
     else
         items = vim.fn.getloclist(info.winid, { id = info.id, items = 0 }).items
     end
+
+    local files_by_bufnr = {}
+
     for i = info.start_idx, info.end_idx do
         local qf_item = items[i]
-        local item = M.normalize_item(qf_item)
+        local item = M.normalize_item(qf_item, files_by_bufnr)
         local item_type = item.type == '' and '' or ' ' .. item.type
         local line
 
@@ -64,6 +87,7 @@ function M.quickfix_textfunc(info)
 
         table.insert(lines, line)
     end
+
     return lines
 end
 

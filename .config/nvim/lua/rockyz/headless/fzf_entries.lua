@@ -24,9 +24,9 @@ end
 ---@param filename string
 ---@return string
 local function get_ansi_icon(filename)
-    local extension = filename:match('^.+%.(.+)$')
-    local icon, highlight_group = devicons.get_icon(filename, extension, { default = true })
-    return colorize_with_ansi(icon, highlight_group)
+    local basename = filename:match('^.*/([^/]+)$') or filename
+    local icon, icon_hl = devicons.get_icon(basename, nil, { default = true })
+    return colorize_with_ansi(icon, icon_hl)
 end
 
 -- Input from `git worktree list -- porcelain -z`:
@@ -131,7 +131,7 @@ function M.write_entries(source)
             -- Output: <icon> <relative_path>\t<relative_path>\t<full_path>
             --
             -- fzf displays field 1. Git commands use field 2, and opening a file uses field 3.
-            local display, full_path, relative_path = unpack(vim.split(line, '\t', { plain = true }))
+            local display, full_path, relative_path = line:match('^([^\t]*)\t([^\t]*)\t([^\t]*)')
             -- The ESC (\x1b in hex) after '[' distinguishes a colored status from a bracketed filename.
             local status_code, display_name = display:match('^(%[\x1b[^%]]*%]) (.*)$')
             has_dotfile_changes = has_dotfile_changes or status_code ~= nil
@@ -146,7 +146,7 @@ function M.write_entries(source)
             --   <relative_path> is the output of `git ls-files --full-name`
             --   <absolute_path> is <git_root>/<relative_path>
             -- Output: <icon> <relative_path>\t<relative_path>\t<absolute_path>
-            local relative_path, absolute_path = unpack(vim.split(line, '\t'))
+            local relative_path, absolute_path = line:match('^([^\t]*)\t([^\t]*)')
             local ansi_icon = get_ansi_icon(absolute_path)
             output_line = ansi_icon .. ' ' .. relative_path .. '\t' .. relative_path .. '\t' .. absolute_path
         else

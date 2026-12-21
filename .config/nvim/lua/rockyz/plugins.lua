@@ -41,7 +41,7 @@ vim.api.nvim_create_autocmd('PackChanged', {
 
 vim.pack.add({
     -- Misc
-    'https://github.com/kyazdani42/nvim-web-devicons',
+    'https://github.com/nvim-tree/nvim-web-devicons',
     'https://github.com/dstein64/vim-startuptime',
     'https://github.com/godlygeek/tabular',
     'https://github.com/tommcdo/vim-lion',

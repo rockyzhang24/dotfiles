@@ -135,7 +135,6 @@ local has_devicons, devicons = pcall(require, 'nvim-web-devicons')
 local mru = require('rockyz.mru')
 
 local M = {}
-local switches = {}
 local actions = {}
 
 local config = {
@@ -220,6 +219,7 @@ local config = {
             ['<Leader>gr'] = 'git_remotes',
             ['<Leader>gl'] = 'git_reflogs',
             ['<Leader>ge'] = 'git_each_ref',
+            ['<Leader>gd'] = 'git_diff',
 
             ['<Leader>fg'] = 'buffer_tags',
             ['<Leader>fG'] = 'tags',
@@ -246,6 +246,7 @@ vim.g.fzf_layout = theme.layout
 ---@field origin_git_root? string
 ---@field cwd? string
 ---@field cur_session_id integer
+---@field session_active boolean
 
 ---Context captured when fzf is launched
 ---@type rockyz.fzf.Context
@@ -261,7 +262,8 @@ local fzf_ctx = {
     -- Working directory at launch time
     cwd = nil,
     -- Session ids are used to discard stale async callbacks from previous finders
-    cur_session_id = 0
+    cur_session_id = 0,
+    session_active = false,
 }
 
 -- Use the general statusline
@@ -334,7 +336,7 @@ vim.api.nvim_create_autocmd('ColorScheme', {
 local function ansi_string(str, hl, from_type, to_type)
     from_type = from_type or 'fg'
     to_type = to_type or 'fg'
-    local cache_key = table.concat({ hl, from_type, to_type }, '\0')
+    local cache_key = hl .. '\0' .. from_type .. '\0' .. to_type
 
     if not cached_ansi[cache_key] then
         cached_ansi[cache_key] = color.hl2ansi(hl, from_type, to_type)
@@ -348,8 +350,8 @@ local function ansi_devicon(filename)
     if not has_devicons then
         return ''
     end
-    local ext = vim.fn.fnamemodify(filename, ':e')
-    local file_icon, file_icon_hl = devicons.get_icon(filename, ext, { default = true })
+    local basename = filename:match('^.*/([^/]+)$') or filename
+    local file_icon, file_icon_hl = devicons.get_icon(basename, nil, { default = true })
     return ansi_string(file_icon, file_icon_hl)
 end
 
@@ -503,13 +505,14 @@ end
 ---@return integer
 local function next_session_id()
     fzf_ctx.cur_session_id = fzf_ctx.cur_session_id + 1
+    fzf_ctx.session_active = true
     return fzf_ctx.cur_session_id
 end
 
 ---@param session_id integer
 ---@return boolean
 local function is_active_session(session_id)
-    return session_id == fzf_ctx.cur_session_id
+    return fzf_ctx.session_active and session_id == fzf_ctx.cur_session_id
 end
 
 local function clear_qf_history_tempfiles()
@@ -566,6 +569,10 @@ end
 ---@param session_id integer
 ---@param callback fun()
 local function open_pipe(session_id, callback)
+    if not is_active_session(session_id) then
+        return
+    end
+
     if not ensure_fifo() then
         return
     end
@@ -607,11 +614,11 @@ local function write(entries, is_multiline)
         return
     end
 
-    local data = table.concat(
-        vim.tbl_map(function(x)
-            return not is_multiline and x .. '\n' or x
-        end, entries)
-    )
+    local data = table.concat(entries, is_multiline and '' or '\n')
+
+    if not is_multiline and #entries > 0 then
+        data = data .. '\n'
+    end
 
     pipe:write(data, function()
         if output_pipe == pipe then
@@ -676,7 +683,23 @@ local function fzf(spec, source)
         return
     end
 
+    local on_exit = spec.exit
+    spec.exit = function(code)
+        if is_active_session(session_id) then
+            fzf_ctx.session_active = false
+        end
+
+        if on_exit then
+            on_exit(code)
+        end
+    end
+
+    -- Avoid fzf.vim's temporary script handling, which converts embedded newlines into NUL bytes
+    -- when 'title' is enabled.
+    local old_title = vim.o.title
+    vim.o.title = false
     vim.fn['fzf#run'](vim.fn['fzf#wrap'](spec))
+    vim.o.title = old_title
 
     fzf_ctx.bufnr = vim.api.nvim_get_current_buf()
     fzf_ctx.winid = vim.api.nvim_get_current_win()
@@ -693,8 +716,14 @@ local function run(finder, from_resume)
         return
     end
 
-    cached_finder = finder
+    local prev_session_id = fzf_ctx.cur_session_id
+
     finder(from_resume)
+
+    -- Only update the finder for resuming when it launched successfully
+    if fzf_ctx.cur_session_id ~= prev_session_id then
+        cached_finder = finder
+    end
 end
 
 -- Resume
@@ -927,14 +956,10 @@ local function buffers_build_entries()
     local max_bufnr = 0
     local bufinfo_list = {}
 
-    for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
-        if
-            vim.api.nvim_buf_is_valid(bufnr)
-            and vim.fn.buflisted(bufnr) == 1
-            and vim.bo[bufnr].filetype ~= 'qf'
-        then
-            max_bufnr = math.max(max_bufnr, bufnr)
-            table.insert(bufinfo_list, vim.fn.getbufinfo(bufnr)[1])
+    for _, bufinfo in ipairs(vim.fn.getbufinfo({ buflisted = 1 })) do
+        if vim.bo[bufinfo.bufnr].filetype ~= 'qf' then
+            max_bufnr = math.max(max_bufnr, bufinfo.bufnr)
+            table.insert(bufinfo_list, bufinfo)
         end
     end
 
@@ -1771,14 +1796,22 @@ local function helptags(from_resume)
     }
 
     local function helptags_build_entries()
-        local langs = vim.split(vim.o.helplang, ',')
+        local langs = vim.split(vim.o.helplang, ',', { plain = true, trimempty = true })
+
+        -- Always fall back to English, following Neovim's :help behavior.
+        if not vim.tbl_contains(langs, 'en') then
+            table.insert(langs, 'en')
+        end
+
         local langs_map = {}
+
         for _, lang in ipairs(langs) do
             langs_map[lang] = true
         end
 
         ---@type table<string, string[]> A map from language to tag files
         local tag_files = {}
+
         local function add_tag_file(lang, file)
             if langs_map[lang] then
                 if tag_files[lang] then
@@ -1789,7 +1822,8 @@ local function helptags(from_resume)
             end
         end
 
-        local all_files = vim.fn.globpath(vim.o.runtimepath, 'doc/*', true, true)
+        local all_files = vim.fn.globpath(vim.o.runtimepath, 'doc/tags*', true, true)
+
         for _, fullpath in ipairs(all_files) do
             local file = vim.fn.fnamemodify(fullpath, ':t')
             if file == 'tags' then
@@ -1802,22 +1836,20 @@ local function helptags(from_resume)
 
         local entries = {}
         local tags_map = {}
-        local delimiter = string.char(9)
+
         for _, lang in ipairs(langs) do
             for _, file in ipairs(tag_files[lang] or {}) do
                 local doc_dir = vim.fn.fnamemodify(file, ':h')
-                local lines = vim.split(io_utils.read_file(file), '\n')
-                for _, line in ipairs(lines) do
+
+                for line in io_utils.read_file(file):gmatch('[^\n]+') do
                     if not line:match('^!_TAG_') then
-                        local fields = vim.split(line, delimiter)
-                        if #fields == 3 and not tags_map[fields[1]] then
-                            -- Entry: <tag>\t<file_fullpath>\t<cmd>\t<tag> <[filename]>
-                            -- {4..} will be presented. {1} <tab> is used to open the tag file; {2}
-                            -- <file_fullpath> is used to open the help file.
-                            local tag = fields[1]
-                            local filename = fields[2] -- help file name
-                            local excmd = fields[3] -- Ex command
-                            local file_fullpath = vim.fs.joinpath(doc_dir, filename) -- help file fullpath
+                        -- Help tags file entry: <tag>\t<filename>\t<excmd>
+                        local tag, filename, excmd = line:match('^([^\t]*)\t([^\t]*)\t([^\t]*)$')
+
+                        if tag and not tags_map[tag] then
+                            local file_fullpath = vim.fs.joinpath(doc_dir, filename)
+
+                            -- Fzf entry: <tag>\t<file_fullpath>\t<cmd>\t<tag> <[filename]>
                             local entry = string.format(
                                 '%s\t%s\t%s\t%s %s',
                                 tag,
@@ -1826,13 +1858,15 @@ local function helptags(from_resume)
                                 ansi_string(tag, 'Label'),
                                 ansi_string('[' .. filename .. ']', 'FzfDesc')
                             )
+
                             table.insert(entries, entry)
+                            tags_map[tag] = true
                         end
-                        tags_map[fields[1]] = true
                     end
                 end
             end
         end
+
         return entries
     end
 
@@ -2153,15 +2187,18 @@ local qf_line_fmt = '%s |%' .. (tostring(5) + ansi_lnum_len) .. 's:%-' .. (tostr
 ---Construct the line shown in fzf quickfix finder. It has the same style as the line in quickfix.
 ---<filename> |<lnum>:<col>| <type> <text>
 ---@param item table
-local function build_qf_fzf_line(item)
-    item = qf.normalize_item(item)
+---@param files_by_bufnr table
+local function build_qf_fzf_line(item, files_by_bufnr)
+    item = qf.normalize_item(item, files_by_bufnr)
     local type = item.type
     local text = item.text
     local type_hl = qf_type_hl[type]
+
     if type_hl then
         type = ansi_string(type, type_hl)
         text = ansi_string(text, type_hl)
     end
+
     local fzf_line = qf_line_fmt:format(
         ansi_string(item.filename, 'QuickfixFilename'),
         ansi_string(tostring(item.lnum), 'QuickfixLnum'),
@@ -2169,7 +2206,8 @@ local function build_qf_fzf_line(item)
         type == '' and '' or ' ' .. type,
         text
     )
-    return fzf_line
+
+    return fzf_line, item.bufname
 end
 
 ---@param win_local boolean true for location list and false for quickfix
@@ -2262,11 +2300,10 @@ local function qf_items_fzf(win_local, from_resume)
 
     local function qf_items_build_entries()
         local entries = {}
+        local files_by_bufnr = {}
         list = win_local and vim.fn.getloclist(0, what) or vim.fn.getqflist(what)
         for _, item in ipairs(list.items) do
-            local bufnr = item.bufnr
-            local bufname = bufnr > 0 and vim.api.nvim_buf_get_name(bufnr) or ''
-            local fzf_line = build_qf_fzf_line(item)
+            local fzf_line, bufname = build_qf_fzf_line(item, files_by_bufnr)
             -- The formatted entries will be fed to fzf.
             -- Each entry is like "index bufname lnum path/to/the/file:134:20 [E] error"
             -- The first three parts are used for fzf itself and won't be presented in fzf window.
@@ -2363,6 +2400,8 @@ local function qf_history_fzf(win_local, from_resume)
         local entries = {}
         local preview_files = {}
 
+        local files_by_bufnr = {}
+
         for i = 1, 10 do
             local what = { nr = i, id = 0, title = true, items = true, size = true }
             local list = win_local and vim.fn.getloclist(0, what) or vim.fn.getqflist(what)
@@ -2394,7 +2433,7 @@ local function qf_history_fzf(win_local, from_resume)
                 if item == nil then
                     break
                 end
-                local str = build_qf_fzf_line(item)
+                local str = build_qf_fzf_line(item, files_by_bufnr)
                 table.insert(errors, str)
             end
             table.insert(preview_files, {
@@ -2571,18 +2610,21 @@ local function build_live_grep_opts(rg, rg_query, path, prompt, extra_opts, from
     return vim.list_extend(opts, extra_opts)
 end
 
+-- Each grep entry: <filename><delimiter><lnum><delimiter><col><delimiter><text>
+-- Capture the first three fields and preserve the remaining text, which may contain the delimiter
+local grep_entry_pattern = '^' .. ('([^' .. grep_delimiter .. ']*)' .. grep_delimiter):rep(3) .. '(.*)$'
+
 local function parse_grep_entry(line)
-    local fields = vim.split(line, grep_delimiter, { plain = true })
-    local lnum, col = tonumber(fields[2]), tonumber(fields[3])
-    if #fields < 4 or fields[1] == '' or not lnum or not col then
+    local filename, lnum, col, text = line:match(grep_entry_pattern)
+    lnum, col = tonumber(lnum), tonumber(col)
+    if not filename or filename == '' or not lnum or not col then
         return
     end
-    return fields[1], lnum, col, table.concat(fields, grep_delimiter, 4)
+    return filename, lnum, col, text
 end
 
 ---Send selections in grep to quickfix or location list
----@param lines string[] lines[1] is the key, lines[2] is the quickfix title and lines[3..] are
----selected entries
+---@param lines string[] lines[1] is the key, lines[2] is the quickfix title and lines[3..] are selected entries
 ---@param is_loclist? boolean Whether to send entries to the location list
 local function grep_send_to_qf(lines, is_loclist)
     local qf_items = {}
@@ -2590,9 +2632,9 @@ local function grep_send_to_qf(lines, is_loclist)
     for i = 3, #lines do
         local filename, lnum, col, text = parse_grep_entry(lines[i])
         if filename then
-            local bufnr = vim.fn.bufnr(filename)
+            -- We don't need to set the bufnr for the qf item, setqflist will get the bufnr based on
+            -- the filename.
             table.insert(qf_items, {
-                bufnr = bufnr ~= -1 and bufnr or nil,
                 filename = filename,
                 lnum = lnum,
                 col = col,
@@ -2816,26 +2858,86 @@ local function symbol_conversion(symbols, ctx, guide_prev, all_entries, all_item
     local offset_encoding = client.offset_encoding
     local bufnr = ctx.bufnr
 
+    ---Cache file information by URI to avoid repeated URI conversions, buffer lookups, and filename
+    ---formatting when multiple symbols share the same file.
+    ---The cache is shared by both passes: collecting rows and constructing entries.
+    ---@type table<string, { bufnr: integer, filename: string, display: string }>
+    local files_by_uri = {}
+
+    local function resolve_symbol_position(symbol)
+        if symbol.location then
+            if symbol.location.range then
+                local uri = symbol.location.uri
+                local info = files_by_uri[uri]
+
+                if not info then
+                    local filename = vim.uri.to_fname(uri)
+                    local devicon = ansi_devicon(filename)
+
+                    info = {
+                        bufnr = vim.uri.to_buf(uri),
+                        filename = filename,
+                        display = (devicon == '' and '' or devicon .. ' ')
+                            .. ansi_string(vim.fn.fnamemodify(filename, ':~:.'), 'FzfFilename'),
+                    }
+
+                    files_by_uri[uri] = info
+                end
+
+                return info.bufnr, symbol.location.range
+            end
+        elseif symbol.selectionRange then
+            return bufnr, symbol.selectionRange
+        end
+    end
+
+    -- Collect the required line numbers for each buffer
+    local rows_by_buf = {}
+
+    local function collect_rows(_symbols)
+        for _, symbol in ipairs(_symbols) do
+            local position_bufnr, range = resolve_symbol_position(symbol)
+
+            if range then
+                local rows = rows_by_buf[position_bufnr] or {}
+                rows_by_buf[position_bufnr] = rows
+
+                if range.start.character > 0 then
+                    rows[range.start.line] = true
+                end
+
+                if range['end'].character > 0 then
+                    rows[range['end'].line] = true
+                end
+            end
+
+            if symbol.children then
+                collect_rows(symbol.children)
+            end
+        end
+    end
+
+    collect_rows(symbols)
+
+    -- Read the required lines from each buffer only once
+    local lines_by_buf = {}
+
+    for position_bufnr, rows in pairs(rows_by_buf) do
+        if next(rows) then
+            lines_by_buf[position_bufnr] = api.get_lines(position_bufnr, vim.tbl_keys(rows))
+        end
+    end
+
     -- For document symbols, this function will be called recursively if the symbol has children
     local function _symbol_conversion(_symbols, _guide_prev)
         for i, symbol in ipairs(_symbols) do
 
-            local filename, range
-            local position_bufnr = bufnr
-            if symbol.location then
-                -- LSP's WorkspaceSymbol[]
-                filename = vim.uri.to_fname(symbol.location.uri)
-                range = symbol.location.range
-                if range then
-                    position_bufnr = vim.uri.to_buf(symbol.location.uri)
-                end
-            elseif symbol.selectionRange then
-                -- LSP's DocumentSymbol[]
-                filename = vim.api.nvim_buf_get_name(bufnr)
-                range = symbol.selectionRange
-            end
+            local position_bufnr, range = resolve_symbol_position(symbol)
 
-            if filename and range then
+            if range then
+                local info = symbol.location and files_by_uri[symbol.location.uri]
+                local filename = info and info.filename or vim.api.nvim_buf_get_name(bufnr)
+
                 local kind = vim.lsp.protocol.SymbolKind[symbol.kind] or 'Unknown'
                 local icon = icons.symbol_kinds[kind]
                 local colored_icon_kind = ansi_string(icon .. ' ' .. kind, 'SymbolKind' .. kind)
@@ -2848,30 +2950,29 @@ local function symbol_conversion(symbols, ctx, guide_prev, all_entries, all_item
 
                 local col = range['start'].character
                 if col > 0 then
-                    local line = api.get_lines(position_bufnr, { row })[row]
+                    local line = lines_by_buf[position_bufnr][row]
                     col = vim.str_byteindex(line, offset_encoding, col, false)
                 end
                 col = col + 1
 
                 local end_col = range['end'].character
                 if end_col > 0 then
-                    local end_line = api.get_lines(position_bufnr, { end_row })[end_row]
+                    local end_line = lines_by_buf[position_bufnr][end_row]
                     end_col = vim.str_byteindex(end_line, offset_encoding, end_col, false)
                 end
                 end_col = end_col + 1
 
                 local fzf_line
+
                 if symbol.location then
                     -- Workspace symbols
-                    local devicon = ansi_devicon(filename)
                     local part1 = '[' .. colored_icon_kind .. '] ' .. symbol.name .. ' ' .. colored_client_name
                     local part1_no_color = '[' .. icon .. ' ' .. kind .. '] ' .. symbol.name .. client_name
                     fzf_line = string.format(
-                        '%s %s%s%s:%s:%s',
+                        '%s %s%s:%s:%s',
                         part1,
                         string.rep(' ', 70 - #part1_no_color), -- add spaces for alignment
-                        devicon == '' and devicon or (devicon .. ' '),
-                        ansi_string(vim.fn.fnamemodify(filename, ':~:.'), 'FzfFilename'),
+                        info.display,
                         ansi_string(tostring(lnum), 'FzfLnum'),
                         ansi_string(tostring(col), 'FzfCol')
                     )
@@ -3064,20 +3165,14 @@ function M.lsp_document_symbol()
     end)
 end
 
--- Resume of workspace_symbols finder needs the predefined symbol query
-local cached_symbol_query = ''
-local function workspace_symbols_resume(from_resume)
-    local params = { query = cached_symbol_query }
-    lsp_symbols('workspace/symbol', params, 'LSP Workspace Symbols', cached_symbol_query, from_resume)
-end
-
 -- LSP workspace symbols
 function M.lsp_workspace_symbol()
     local symbol_query = vim.fn.input('Query: ')
-    cached_symbol_query = symbol_query
-    cached_finder = workspace_symbols_resume
-    local params = { query = symbol_query }
-    lsp_symbols('workspace/symbol', params, 'LSP Workspace Symbols', symbol_query)
+
+    run(function(from_resume)
+        local params = { query = symbol_query }
+        lsp_symbols('workspace/symbol', params, 'LSP Workspace Symbols', symbol_query, from_resume)
+    end)
 end
 
 --------------------------------------------------------------------------------
@@ -3103,18 +3198,33 @@ local function locations_to_entries_and_items(locations, ctx, all_entries, all_i
 
     local items = vim.lsp.util.locations_to_items(locations, client.offset_encoding)
     vim.list_extend(all_items, items)
+
+    ---Cache formatted filenames to avoid repeated devicon lookups and path formatting when multiple
+    ---locations refer to the same file.
+    ---@type table<string, string>
+    local display_by_filename = {}
+
     -- Construct fzf entries
     for _, item in ipairs(items) do
         local filename = item.filename
+        ---@cast filename string
         local lnum = item.lnum
         local col = item.col
-        local icon = ansi_devicon(filename)
-        local fzf_line = icon == '' and icon or icon .. ' '
-        ---@diagnostic disable-next-line: param-type-mismatch
-        .. ansi_string(vim.fn.fnamemodify(filename, ':~:.'), 'FzfFilename')
-        .. ':' .. ansi_string(tostring(lnum), 'FzfLnum')
-        .. ':' .. ansi_string(tostring(col), 'FzfCol')
-        .. ': ' .. item.text
+
+        local display = display_by_filename[filename]
+
+        if not display then
+            local icon = ansi_devicon(filename)
+            display = (icon == '' and '' or icon .. ' ')
+                .. ansi_string(vim.fn.fnamemodify(filename, ':~:.'), 'FzfFilename')
+            display_by_filename[filename] = display
+        end
+
+        local fzf_line = display
+            .. ':' .. ansi_string(tostring(lnum), 'FzfLnum')
+            .. ':' .. ansi_string(tostring(col), 'FzfCol')
+            .. ': ' .. item.text
+
         local entry = table.concat({
             #all_entries + 1,
             client.offset_encoding,
@@ -3363,19 +3473,37 @@ local function diagnostics(from_resume, opts)
 
     local function diagnostics_build_entries()
         local diag_icons = {
-            { text = 'E', hl = 'DiagnosticError', }, -- Error
-            { text = 'W', hl = 'DiagnosticWarn', }, -- Warn
-            { text = 'I', hl = 'DiagnosticInfo', }, -- Info
-            { text = 'H', hl = 'DiagnosticHint', }, -- Hint
+            ansi_string('E', 'DiagnosticError'),
+            ansi_string('W', 'DiagnosticWarn'),
+            ansi_string('I', 'DiagnosticInfo'),
+            ansi_string('H', 'DiagnosticHint'),
         }
 
         local entries = {}
+
+        ---Cache file information by buffer number to avoid repeated buffer name lookups, devicon
+        ---lookups, and filename formatting.
+        ---@type table<integer, { filename: string, display: string }>
+        local files_by_bufnr = {}
+
         for _, diag in ipairs(diags) do
             local bufnr = diag.bufnr
-            ---@diagnostic disable-next-line: param-type-mismatch
-            local filename = vim.api.nvim_buf_get_name(bufnr)
-            local devicon = ansi_devicon(filename)
-            local diag_icon = ansi_string(diag_icons[diag.severity].text, diag_icons[diag.severity].hl)
+            ---@cast bufnr integer
+
+            local info = files_by_bufnr[bufnr]
+
+            if not info then
+                local filename = vim.api.nvim_buf_get_name(bufnr)
+                info = {
+                    filename = filename,
+                    display = ansi_devicon(filename) .. ' '
+                        .. ansi_string(vim.fn.fnamemodify(filename, ':~:.'), 'QuickfixFilename'),
+                }
+                files_by_bufnr[bufnr] = info
+            end
+
+            local diag_icon = diag_icons[diag.severity]
+
             local lnum = diag.lnum + 1
             local col = diag.col + 1
             -- Entry: <index>\t<filename>\t<lnum>\t<col>\t<fzf_line>
@@ -3384,10 +3512,9 @@ local function diagnostics(from_resume, opts)
             local fzf_line = string.format(
                 -- Use `\0` and fzf's `--read0` to support multi-line items
                 -- Ref: https://junegunn.github.io/fzf/tips/processing-multi-line-items/
-                '%s %s %s:%s:%s:\n%s%s\0',
+                '%s %s:%s:%s:\n%s%s\0',
                 diag_icon,
-                devicon,
-                ansi_string(vim.fn.fnamemodify(filename, ':~:.'), 'QuickfixFilename'),
+                info.display,
                 ansi_string(tostring(lnum), 'QuickfixLnumCol'),
                 ansi_string(tostring(col), 'QuickfixLnumCol'),
                 string.rep(' ', 2) .. (diag.source and '[' .. diag.source .. '] ' or ''),
@@ -3395,12 +3522,13 @@ local function diagnostics(from_resume, opts)
             )
             table.insert(entries, table.concat({
                 #entries + 1,
-                filename,
+                info.filename,
                 lnum,
                 col,
                 fzf_line
             }, '\t'))
         end
+
         return entries
     end
 
@@ -3570,28 +3698,27 @@ local function git_status(from_resume)
             '--header',
             ':: CTRL-H (unstage), CTRL-L (stage), CTRL-ALT-R (reset)',
             '--preview',
-            -- Three cases:
-            -- 1) Untracked:
-            --   folder: list contents of the folder by tree
-            --   file: git diff --no-index /dev/null <file>
-            -- 2) Unstaged: git diff <file>
-            -- 3) Staged: git diff --staged <file>
+            -- Untracked files or directories, staged changes, and unstaged changes.
             'root=' .. escaped_root_dir .. '; \
-            file={s2}; old_path={s3}; \
-            git_status=$(git --literal-pathspecs -C "$root" status -s -uall -- "$file"); \
-            if [[ $git_status == "?? "* ]]; then \
+            entry={1}; file={s2}; old_path={s3}; \
+            if [[ $entry == "[??]"* ]]; then \
                 if [[ -d "$root/$file" ]]; then \
                     tree -C -- "$root/$file"; \
                 else \
                     git -C "$root" diff --no-index -- /dev/null "$file" | ' .. diff_pager .. '; \
                 fi; \
             else \
-                diff_output=$(git --literal-pathspecs -C "$root" diff -- "$file"); \
-                if [[ -n $diff_output ]]; then \
-                    printf "%s\\n" "$diff_output" | ' .. diff_pager .. '; \
-                else \
-                    git --literal-pathspecs -C "$root" diff --staged -- "$file" ${old_path:+"$old_path"} | ' .. diff_pager .. '; \
-                fi; \
+                { \
+                    if [[ ${entry:1:1} != " " ]]; then \
+                        printf "Staged changes\\n"; \
+                        git --literal-pathspecs -C "$root" diff --staged --color=always -- "$file" ${old_path:+"$old_path"}; \
+                        printf "\\n"; \
+                    fi; \
+                    if [[ ${entry:2:1} != " " ]]; then \
+                        printf "Unstaged changes\\n"; \
+                        git --literal-pathspecs -C "$root" diff --color=always -- "$file"; \
+                    fi; \
+                } | ' .. diff_pager .. '; \
             fi',
             '--bind',
             make_label_bind('{1}'),
@@ -3635,10 +3762,6 @@ function M.git_status()
     run(git_status)
 end
 
---------------------------------------------------------------------------------
--- Git branches
---------------------------------------------------------------------------------
-
 ---Copy a list of items (e.g., list of commit hashes) into the register.
 ---Items are joined into a single string using the given separator.
 ---@param items string[]
@@ -3657,156 +3780,6 @@ local function copy_items(items, sep)
     vim.fn.setreg([[0]], text)
 
     notify.info(string.format('Copied %d item(s) to register %s', #items, reg))
-end
-
-local function git_branches(from_resume)
-    local root_dir = get_git_root()
-    if root_dir == nil then
-        return
-    end
-
-    fzf_ctx.origin_git_root = root_dir
-    local escaped_root_dir = shellescape(root_dir)
-
-    local git_branch_cmd = 'git -C '
-        .. escaped_root_dir
-        .. " branch --sort=-committerdate --sort='refname:rstrip=-2' --sort=-HEAD -vv --color=always --format=$'%(HEAD) %(color:yellow)%(refname:short) %(color:green)(%(committerdate:relative))\t%(color:blue)%(subject)%(color:reset)'"
-
-    --
-    -- Extract the branch name for fzf preview and border label
-    --
-    --   entry                            |  extracted branch
-    --------------------------------------+-----------------
-    --   branch                           |    branch
-    --   remotes/origin/branch            |    remotes/origin/branch
-    -- * (HEAD detached at origin/branch) |    origin/branch
-    --
-    local extract_branch_cmd = ' \
-        [[ {1} == "*" ]] && branch={2} || branch={1}; \
-        [[ $branch == "(HEAD" ]] && entry={} && branch=${entry#*\\(HEAD detached at } && branch=${branch%%\\)*}; \
-        echo $branch \
-    '
-    local selected_branch_file = shellescape(vim.fn.stdpath('cache') .. '/fzf-selected-branch')
-    local spec = {
-        ['sink*'] = function(lines)
-            local key = lines[1]
-
-            if key == '' then
-                -- ENTER to checkout the branch
-                if #lines > 2 then
-                    notify.warn('[FZF] Multi-select not supported for checkout')
-                    return
-                end
-
-                local entry = lines[2]
-                if not entry then
-                    return
-                end
-
-                if entry:sub(1, 1) == '*' then
-                    notify.info('[FZF] This branch is already the active one')
-                    return
-                end
-
-                local branch = entry:match('^%s*(%S+)')
-                if not branch then
-                    return
-                end
-
-                local ref_result = vim.system({
-                    'git', '-C', root_dir, 'rev-parse',
-                    '--symbolic-full-name', '--verify', '--end-of-options', branch
-                }, { text = true }):wait()
-
-                local ref = vim.trim(ref_result.stdout or '')
-                local local_branch = ref:match('^refs/heads/(.+)$')
-                local cmd = { 'git', '-C', root_dir, 'switch' }
-
-                if local_branch then
-                    vim.list_extend(cmd, { '--', local_branch })
-                elseif vim.startswith(ref, 'refs/remotes/') then
-                    vim.list_extend(cmd, { '--track', '--', ref })
-                else
-                    notify.warn('[FZF] Unable to resolve branch: ' .. branch)
-                    return
-                end
-
-                notify.info('Switching to ' .. branch .. ' branch...')
-                vim.system(cmd, { text = true }, function(obj)
-                    if obj.code ~= 0 then
-                        notify.error({ obj.stderr, obj.stdout })
-                        return
-                    end
-                    vim.schedule(function()
-                        vim.cmd('checktime')
-                        notify.info('Switched to ' .. branch .. ' branch.')
-                    end)
-                end)
-            elseif key == 'ctrl-y' then
-                -- CTRL-Y to copy branch names
-                local branches = {}
-                for i = 2, #lines do
-                    local branch = string.match(lines[i], '^%s*%*?%s*(.-)%s*%(')
-                    branches[#branches + 1] = branch
-                end
-                copy_items(branches)
-            end
-        end,
-        options = get_fzf_opts(from_resume, {
-            '--prompt',
-            'Git Branches> ',
-            '--header',
-            ':: ENTER (checkout), ALT-BS (delete branches), ALT-O (open in browser)\n' ..
-            ':: ALT-C (list commits), ALT-A (toggle local/all branches), CTRL-Y (copy branch name)',
-            '--expect',
-            expect_keys({
-                extra = { 'ctrl-y' },
-                include_defaults = false,
-            }),
-            '--preview-window',
-            'down,60%',
-            '--preview',
-            "git -C " .. escaped_root_dir .. " log --oneline --graph --date=short --color=always --pretty='format:%C(auto)%cd %h%d %s' $(" .. extract_branch_cmd .. ")",
-            '--bind',
-            'ctrl-/:change-preview-window(right,60%|hidden|)+refresh-preview',
-            '--bind',
-            make_label_bind('Branch: $(' .. extract_branch_cmd .. ')'),
-            '--bind',
-            "alt-bs:execute-silent( \
-                cat {+f} | \
-                awk '$1 != \"*\" { print $1 }' | \
-                xargs -r git -C " .. escaped_root_dir .. " branch --delete \
-            )+reload(" ..
-                git_branch_cmd .. " \
-            )",
-            '--bind',
-            'alt-o:execute-silent( \
-                open-giturl branch {} \
-            )',
-            '--bind',
-            'alt-a:transform:case "$FZF_PROMPT" in \
-                *"[ALL]"*) echo "change-prompt(Git Branches> )+reload:' .. git_branch_cmd .. '" ;; \
-                *) echo "change-prompt(Git Branches [ALL]> )+reload:' .. git_branch_cmd .. ' --all" ;; \
-            esac',
-            '--bind',
-            "alt-c:execute-silent( \
-                cut -c3- <<< {} | cut -d' ' -f1 > " .. selected_branch_file .. "; " ..
-                remote_call('switches.branch_commits') .. " \
-            )+abort",
-        }),
-        -- Move the cursor back to fzf window after finder switching
-        exit = function()
-            if fzf_ctx.winid and vim.api.nvim_win_is_valid(fzf_ctx.winid) then
-                vim.api.nvim_set_current_win(fzf_ctx.winid)
-            end
-        end,
-    }
-
-    fzf(spec, git_branch_cmd)
-end
-
-function M.git_branches()
-    run(git_branches)
 end
 
 --------------------------------------------------------------------------------
@@ -3910,8 +3883,80 @@ local function git_commits_sink(lines)
     end
 end
 
-local function git_commits(from_resume, branch)
-    local root_dir = get_git_root()
+---List files changed in the selected commits.
+---@param from_resume? boolean
+---@param commits string[]
+---@param root_dir string
+---@param on_back fun()
+local function tree_files(from_resume, commits, root_dir, on_back)
+    fzf_ctx.origin_git_root = root_dir
+
+    local commits_str = table.concat(commits, ' ')
+    local escaped_git_root = shellescape(root_dir)
+
+    -- Format of each entry: <icon> <relative_path>\t<relative_path>\t<absolute_path>
+
+    local diff_tree_cmd = 'git -C ' .. escaped_git_root
+        .. ' -c core.quotePath=false diff-tree --root --diff-merges=first-parent'
+        .. ' --no-commit-id --name-only -r'
+
+    local cmd = #commits == 1
+        and diff_tree_cmd .. ' ' .. commits_str
+        or 'git -C ' .. escaped_git_root .. ' rev-parse ' .. commits_str
+            .. ' | ' .. diff_tree_cmd .. ' --stdin'
+
+    cmd = cmd .. " | sort -u | \
+        while IFS= read -r relpath; do \
+            printf '%s\t%s\n' \"$relpath\" " .. escaped_git_root .. "/\"$relpath\" \
+        done | " .. format_entries_cmd('git_lsfiles_fullname')
+
+    local spec = {
+        ['sink*'] = function(lines)
+            if lines[1] == 'alt-b' then
+                vim.schedule(on_back)
+            else
+                files_sink(lines)
+            end
+        end,
+
+        options = get_fzf_opts(from_resume, {
+            '--delimiter',
+            '\t',
+            '--with-nth',
+            '1',
+            '--accept-nth',
+            '3',
+            '--prompt',
+            'Files in ' .. commits_str .. '> ',
+            '--header',
+            ':: ALT-O (open in browser), ALT-B (back to the previous finder)',
+            '--expect',
+            expect_keys({
+                extra = { 'alt-b' },
+            }),
+            '--preview',
+            'git --literal-pathspecs -C ' .. escaped_git_root
+                .. ' -c core.quotePath=false show --diff-merges=first-parent'
+                .. ' --no-ext-diff --color=always --format="format:commit %h %s" '
+                .. commits_str .. ' -- {2} | ' .. diff_pager
+                .. ' --commit-style=raw --commit-decoration-style=box',
+            '--bind',
+            make_label_bind('{1}'),
+            '--bind',
+            'alt-o:execute-silent( \
+                open-giturl file {2} \
+            )',
+        }),
+    }
+
+    fzf(spec, cmd)
+end
+
+local function git_commits(from_resume, branch, state, on_back)
+    state = state or {}
+
+    local root_dir = state.root_dir or get_git_root()
+
     if root_dir == nil then
         return
     end
@@ -3930,10 +3975,63 @@ local function git_commits(from_resume, branch)
         prompt = prompt .. ' in ' .. branch .. ' branch'
     end
 
-    local selected_commits_file = shellescape(vim.fn.stdpath('cache') .. '/fzf-selected-commits')
+    local extra_keys = { 'ctrl-y', 'alt-f' }
+
+    if on_back then
+        extra_keys[#extra_keys + 1] = 'alt-b'
+    end
 
     local spec = {
-        ['sink*'] = git_commits_sink,
+        ['sink*'] = function(lines)
+            -- With --print-query and --expect, fzf returns the query first, followed by the pressed
+            -- key and the selected commit hashes.
+            local query = table.remove(lines, 1) or ''
+
+            if lines[1] == 'alt-b' and on_back then
+                vim.schedule(on_back)
+                return
+            end
+
+            if lines[1] ~= 'alt-f' then
+                git_commits_sink(lines)
+                return
+            end
+
+            local commits = {}
+
+            for i = 2, #lines do
+                -- Graph-only lines do not contain a commit hash
+                if lines[i]:match('^%x+$') then
+                    commits[#commits + 1] = lines[i]
+                end
+            end
+
+            if #commits == 0 then
+                return
+            end
+
+            -- Capture the current finder state for backward navigation
+            local previous_state = {
+                root_dir = root_dir,
+                query = query,
+            }
+
+            -- Preserve the original on_back callback when returning from Tree Files so that we can
+            -- continue navigating back to the caller of Git Commits.
+            local function return_to_commit()
+                run(function(resume)
+                    git_commits(resume, branch, previous_state, on_back)
+                end)
+            end
+
+            -- Launch the next finder after the current session has closed
+            vim.schedule(function()
+                run(function(resume)
+                    tree_files(resume, commits, root_dir, return_to_commit)
+                end)
+            end)
+        end,
+
         options = get_fzf_opts(from_resume, {
             '--delimiter',
             '\t',
@@ -3943,12 +4041,15 @@ local function git_commits(from_resume, branch)
             '2',
             '--prompt',
             prompt .. '> ',
+            '--query',
+            state.query or '',
+            '--print-query',
             '--header',
             ':: ENTER (checkout commit), CTRL-Y (yank commits), ALT-O (open in browser)\n' ..
-            ':: ALT-F (list files)',
+            ':: ALT-F (list files)' .. (on_back and ', ALT-B (back to the previous finder)' or ''),
             '--expect',
             expect_keys({
-                extra = { 'ctrl-y' },
+                extra = extra_keys,
                 include_defaults = false,
             }),
             '--preview-window',
@@ -3963,18 +4064,7 @@ local function git_commits(from_resume, branch)
             'alt-o:execute-silent( \
                 open-giturl commit {} \
             )',
-            '--bind',
-            "alt-f:execute-silent( \
-                printf '%s\\n' {+2} > " .. selected_commits_file .. "; " ..
-                remote_call('switches.tree_files') .. " \
-            )+abort",
         }),
-        -- After switching to the tree_files finder, we use `abort` action to close the git_commits finder, but the cursor, instead of staying in the tree_files finder, jumps to the source window. We need to bring it back.
-        exit = function()
-            if fzf_ctx.winid and vim.api.nvim_win_is_valid(fzf_ctx.winid) then
-                vim.api.nvim_set_current_win(fzf_ctx.winid)
-            end
-        end,
     }
 
     fzf(spec, git_commits_cmd)
@@ -4071,6 +4161,193 @@ end
 
 function M.git_buffer_commits()
     run(git_buf_commits)
+end
+
+--------------------------------------------------------------------------------
+-- Git branches
+--------------------------------------------------------------------------------
+
+local function git_branches(from_resume, state)
+    state = state or {}
+
+    local root_dir = state.root_dir or get_git_root()
+
+    if root_dir == nil then
+        return
+    end
+
+    fzf_ctx.origin_git_root = root_dir
+    local escaped_root_dir = shellescape(root_dir)
+
+    local git_branch_cmd = 'git -C '
+        .. escaped_root_dir
+        .. " branch --sort=-committerdate --sort='refname:rstrip=-2' --sort=-HEAD -vv --color=always --format=$'%(HEAD) %(color:yellow)%(refname:short) %(color:green)(%(committerdate:relative))\t%(color:blue)%(subject)%(color:reset)'"
+
+    --
+    -- Extract the branch name for fzf preview and border label
+    --
+    --   entry                            |  extracted branch
+    --------------------------------------+-----------------
+    --   branch                           |    branch
+    --   remotes/origin/branch            |    remotes/origin/branch
+    -- * (HEAD detached at origin/branch) |    origin/branch
+    --
+    local extract_branch_cmd = ' \
+    [[ {1} == "*" ]] && branch={2} || branch={1}; \
+    [[ $branch == "(HEAD" ]] && entry={} && branch=${entry#*\\(HEAD detached at } && branch=${branch%%\\)*}; \
+    echo $branch \
+    '
+    local spec = {
+        ['sink*'] = function(lines)
+            local query = table.remove(lines, 1) or ''
+            local key = lines[1]
+
+            if key == '' then
+                -- ENTER to checkout the branch
+                if #lines > 2 then
+                    notify.warn('[FZF] Multi-select not supported for checkout')
+                    return
+                end
+
+                local entry = lines[2]
+                if not entry then
+                    return
+                end
+
+                if entry:sub(1, 1) == '*' then
+                    notify.info('[FZF] This branch is already the active one')
+                    return
+                end
+
+                local branch = entry:match('^%s*(%S+)')
+                if not branch then
+                    return
+                end
+
+                local ref_result = vim.system({
+                    'git', '-C', root_dir, 'rev-parse',
+                    '--symbolic-full-name', '--verify', '--end-of-options', branch
+                }, { text = true }):wait()
+
+                local ref = vim.trim(ref_result.stdout or '')
+                local local_branch = ref:match('^refs/heads/(.+)$')
+                local cmd = { 'git', '-C', root_dir, 'switch' }
+
+                if local_branch then
+                    vim.list_extend(cmd, { '--', local_branch })
+                elseif vim.startswith(ref, 'refs/remotes/') then
+                    vim.list_extend(cmd, { '--track', '--', ref })
+                else
+                    notify.warn('[FZF] Unable to resolve branch: ' .. branch)
+                    return
+                end
+
+                notify.info('Switching to ' .. branch .. ' branch...')
+                vim.system(cmd, { text = true }, function(obj)
+                    if obj.code ~= 0 then
+                        notify.error({ obj.stderr, obj.stdout })
+                        return
+                    end
+                    vim.schedule(function()
+                        vim.cmd('checktime')
+                        notify.info('Switched to ' .. branch .. ' branch.')
+                    end)
+                end)
+            elseif key == 'ctrl-y' then
+                -- CTRL-Y to copy branch names
+                local branches = {}
+                for i = 2, #lines do
+                    local branch = string.match(lines[i], '^%s*%*?%s*(.-)%s*%(')
+                    branches[#branches + 1] = branch
+                end
+                copy_items(branches)
+            elseif key == 'alt-c-local' or key == 'alt-c-all' then
+                -- ALT-C to list commits in the selected branch
+                if #lines ~= 2 then
+                    notify.warn('[FZF] Select exactly one branch to list commits')
+                    return
+                end
+
+                local branch = lines[2]:match('^%s*%*?%s*(%S+)')
+                if not branch then
+                    return
+                end
+
+                -- Use HEAD as the revision when browsing commits in detached HEAD state
+                if branch == '(HEAD' then
+                    branch = 'HEAD'
+                end
+
+                -- Preserve the query and branch browsing mode for backward navigation
+                local previous_state = {
+                    root_dir = root_dir,
+                    query = query,
+                    all = key == 'alt-c-all',
+                }
+
+                vim.schedule(function()
+                    run(function(resume)
+                        git_commits(resume, branch, { root_dir = root_dir }, function()
+                            run(function(back_resume)
+                                git_branches(back_resume, previous_state)
+                            end)
+                        end)
+                    end)
+                end)
+            end
+        end,
+
+        options = get_fzf_opts(from_resume, {
+            '--prompt',
+            state.all and 'Git Branches [ALL]> ' or 'Git Branches> ',
+            '--query',
+            state.query or '',
+            '--print-query',
+            '--header',
+            ':: ENTER (checkout), ALT-BS (delete branches), ALT-O (open in browser)\n' ..
+            ':: ALT-C (list commits), ALT-A (toggle local/all branches), CTRL-Y (copy branch name)',
+            '--preview-window',
+            'down,60%',
+            '--preview',
+            "git -C " .. escaped_root_dir .. " log --oneline --graph --date=short --color=always --pretty='format:%C(auto)%cd %h%d %s' $(" .. extract_branch_cmd .. ")",
+            '--bind',
+            'enter:print()+accept,ctrl-y:print(ctrl-y)+accept',
+            -- Encode the current branch browsing mode in the action identifier so it can be
+            -- restored when navigating back from Git Commits
+            '--bind',
+            'alt-c:transform:case "$FZF_PROMPT" in \
+                *"[ALL]"*) echo "print(alt-c-all)+accept" ;; \
+                *) echo "print(alt-c-local)+accept" ;; \
+            esac',
+            '--bind',
+            'ctrl-/:change-preview-window(right,60%|hidden|)+refresh-preview',
+            '--bind',
+            make_label_bind('Branch: $(' .. extract_branch_cmd .. ')'),
+            '--bind',
+            "alt-bs:execute-silent( \
+                cat {+f} | \
+                awk '$1 != \"*\" { print $1 }' | \
+                xargs -r git -C " .. escaped_root_dir .. " branch --delete \
+                    )+reload(" ..
+                    git_branch_cmd .. " \
+                )",
+            '--bind',
+            'alt-o:execute-silent( \
+                open-giturl branch {} \
+            )',
+            '--bind',
+            'alt-a:transform:case "$FZF_PROMPT" in \
+                *"[ALL]"*) echo "change-prompt(Git Branches> )+reload:' .. git_branch_cmd .. '" ;; \
+                *) echo "change-prompt(Git Branches [ALL]> )+reload:' .. git_branch_cmd .. ' --all" ;; \
+            esac',
+        }),
+    }
+
+    fzf(spec, state.all and git_branch_cmd .. ' --all' or git_branch_cmd)
+end
+
+function M.git_branches()
+    run(git_branches)
 end
 
 --------------------------------------------------------------------------------
@@ -4513,8 +4790,13 @@ end
 -- Git each refs
 --------------------------------------------------------------------------------
 
-local function git_each_ref(from_resume)
-    local root_dir = get_git_root()
+---@param from_resume? boolean
+---@param state? { root_dir: string, query: string, all: boolean }
+local function git_each_ref(from_resume, state)
+    state = state or {}
+
+    local root_dir = state.root_dir or get_git_root()
+
     if root_dir == nil then
         return
     end
@@ -4530,11 +4812,15 @@ local function git_each_ref(from_resume)
         "--color=always",
         ref_format,
     }, " ")
+
     local local_refs_cmd = "git -C " .. escaped_root_dir .. " for-each-ref --exclude='refs/remotes' " .. cmd_opts .. " | column -ts$'\\t'"
     local all_refs_cmd = "git -C " .. escaped_root_dir .. " for-each-ref " .. cmd_opts .. " | column -ts$'\\t'"
 
     local spec = {
         ['sink*'] = function(lines)
+            -- With --print-query and print() actions, fzf returns the query first, followed by the
+            -- action identifier and selected refs.
+            local query = table.remove(lines, 1) or ''
             local key = lines[1]
             if key == 'ctrl-y' then
                 -- CTRL-Y to copy refs
@@ -4547,6 +4833,32 @@ local function git_each_ref(from_resume)
                     refs[#refs + 1] = ref
                 end
                 copy_items(refs)
+            elseif key == 'alt-d-local' or key == 'alt-d-all' then
+                -- ALT-D: compare HEAD against the selected ref's merge base
+                if #lines ~= 2 then
+                    notify.warn('[FZF] Select exactly one ref to compare against HEAD')
+                    return
+                end
+
+                local ref = lines[2]
+
+                -- Capture the current finder state before switching to Git Diff.
+                -- The on_back callback closes over this state so we can restore it without relying
+                -- on global state or temporary files.
+                local previous_state = {
+                    root_dir = root_dir,
+                    query = query,
+                    all = key == 'alt-d-all',
+                }
+
+                -- Defer the switch until the current fzf session has finished closing
+                vim.schedule(function()
+                    M.git_diff(ref .. '...HEAD', function()
+                        run(function(resume)
+                            git_each_ref(resume, previous_state)
+                        end)
+                    end)
+                end)
             end
         end,
         options = get_fzf_opts(from_resume, {
@@ -4556,15 +4868,26 @@ local function git_each_ref(from_resume)
             '--accept-nth',
             '2', -- print only refs
             '--prompt',
-            'Git Each Ref> ',
+            state.all and 'Git Each Ref [ALL]> ' or 'Git Each Ref> ',
+            '--query',
+            state.query or '',
+            '--print-query',
             '--header',
             ':: ALT-A (toggle local/all), ALT-E (examine in tabpage), ALT-O (open in browser)\n' ..
-            ':: CTRL-Y (copy refs), CTRL-ALT-Y (copy refs without remote prefix)',
-            '--expect',
-            expect_keys({
-                extra = { 'ctrl-y', 'ctrl-alt-y' },
-                include_defaults = false,
-            }),
+            ':: CTRL-Y (copy refs), CTRL-ALT-Y (copy refs without remote prefix), ALT-D (diff ref...HEAD)',
+            '--bind',
+            'enter:print()+accept,ctrl-y:print(ctrl-y)+accept,ctrl-alt-y:print(ctrl-alt-y)+accept',
+            -- Encode the current ref browsing mode in the action identifier so it can be restored
+            -- when navigating back from Git Diff.
+            -- Output:
+            --   <query>
+            --   <alt-d-local or alt-d-all>
+            --   <selected ref>
+            '--bind',
+            'alt-d:transform:case "$FZF_PROMPT" in \
+                *"[ALL]"*) echo "print(alt-d-all)+accept" ;; \
+                *) echo "print(alt-d-local)+accept" ;; \
+            esac',
             '--preview-window',
             'down,40%',
             '--preview',
@@ -4587,7 +4910,7 @@ local function git_each_ref(from_resume)
         })
     }
 
-    fzf(spec, local_refs_cmd)
+    fzf(spec, state.all and all_refs_cmd or local_refs_cmd)
 end
 
 function M.git_each_ref()
@@ -4623,6 +4946,116 @@ function actions.show_ref(ref)
             vim.bo[current_bufnr].modifiable = false
             vim.api.nvim_buf_set_name(current_bufnr, 'git show with ref: ' .. ref)
         end)
+    end)
+end
+
+--------------------------------------------------------------------------------
+-- Git diff
+--------------------------------------------------------------------------------
+
+---Browse files changed between Git revisions.
+---When launched from another finder, an optional callback enables backward navigation without
+---coupling this finder to its caller.
+---@param from_resume? boolean
+---@param range string
+---@param on_back? fun() Callback to return to the previous finder
+local function git_diff(from_resume, range, on_back)
+    local root_dir = get_git_root()
+    if not root_dir then
+        return
+    end
+
+    fzf_ctx.origin_git_root = root_dir
+
+    local escaped_root_dir = shellescape(root_dir)
+    local escaped_range = shellescape(range)
+
+    local spec = {
+        ['sink*'] = function(lines)
+            if lines[1] == 'alt-b' and on_back then
+                vim.schedule(on_back)
+            else
+                files_sink(lines)
+            end
+        end,
+        options = get_fzf_opts(from_resume, {
+            '--delimiter',
+            '\t',
+            '--with-nth',
+            '1',
+            '--accept-nth',
+            '3',
+            '--prompt',
+            'Git Diff [' .. range .. ']> ',
+            '--expect',
+            expect_keys({
+                extra = on_back and { 'alt-b' } or {},
+            }),
+            '--preview',
+            'git --literal-pathspecs -C ' .. escaped_root_dir
+                .. ' diff --no-ext-diff --no-renames --color=always --end-of-options '
+                .. escaped_range .. ' -- {2} | ' .. diff_pager,
+            '--bind',
+            make_label_bind('{1}'),
+        }),
+    }
+
+    if on_back then
+        vim.list_extend(spec.options, {
+            '--header',
+            ':: ALT-B (back to the previous finder)',
+        })
+    end
+
+    local function git_diff_source(session_id)
+        vim.system({
+            'git', '-C', root_dir,
+            'diff', '--no-ext-diff', '--no-renames', '--no-color',
+            '--name-only', '-z', '--end-of-options', range, '--',
+        }, {}, function(obj)
+            vim.schedule(function()
+                if not is_active_session(session_id) then
+                    return
+                end
+
+                if obj.code ~= 0 then
+                    system_on_error(obj.stderr, obj.stdout)
+                    emit({})
+                    return
+                end
+
+                local entries = {}
+
+                for path in (obj.stdout or ''):gmatch('[^%z]+') do
+                    if not path:find('[\t\r\n]') then
+                        -- Entry: <icon> <relative_path>\t<relative_path>\t<absolute_path>
+                        entries[#entries + 1] = ansi_devicon(path) .. ' '
+                            .. path .. '\t' .. path .. '\t' .. root_dir .. '/' .. path
+                    end
+                end
+
+                emit(entries)
+            end)
+        end)
+    end
+
+    fzf(spec, git_diff_source)
+end
+
+---@param range? string e.g., HEAD~3..HEAD, origin/master...HEAD
+---@param on_back? fun()
+function M.git_diff(range, on_back)
+    if not range or range == '' then
+        vim.ui.input({ prompt = 'Git diff range: ' }, function(input)
+            if input and input ~= '' then
+                M.git_diff(input, on_back)
+            end
+        end)
+        return
+    end
+
+    run(function(from_resume)
+        git_diff(from_resume, range, on_back)
     end)
 end
 
@@ -4714,22 +5147,35 @@ local function tags(from_resume)
 
     local function tags_build_entries()
         local entries = {}
+
         for _, tagfile in ipairs(tagfiles) do
             tagfile = vim.fn.fnamemodify(tagfile, ':p')
+            local tag_dir = vim.fn.fnamemodify(tagfile, ':h')
+            local file_cache = {}
+
             for line in io_utils.read_file(tagfile):gmatch('[^\n]*\n') do
                 if not line:match('^!_TAG_') then
                     local tagname, filename, excmd = line:match('([^\t]+)\t([^\t]+)\t(.*);"')
-                    local devicon = ansi_devicon(filename)
+
+                    local info = file_cache[filename]
+                    if not info then
+                        info = {
+                            path = filename:match('^/') and filename or (tag_dir .. '/' .. filename),
+                            display = ansi_devicon(filename) .. ' '
+                                .. ansi_string(vim.fn.fnamemodify(filename, ':~:.'), 'FzfFilename'),
+                        }
+                        file_cache[filename] = info
+                    end
+
                     local fzf_line = string.format(
-                        '%-30s %s %s%s',
+                        '%-30s %s%s',
                         tagname,
-                        devicon,
-                        ansi_string(vim.fn.fnamemodify(filename, ':~:.'), 'FzfFilename'),
+                        info.display,
                         excmd == '' and '' or (tonumber(excmd) == nil and ': ' .. ansi_string(excmd, 'FzfTagsPattern') or ': ' .. ansi_string(excmd, 'Number'))
                     )
+
                     entries[#entries + 1] = table.concat({
-                        -- Absolute file path relative to the tag file
-                        filename:match('^/') and filename or (vim.fn.fnamemodify(tagfile, ':h') .. '/' .. filename),
+                        info.path,
                         excmd == '' and -1 or excmd,
                         tagname,
                         fzf_line,
@@ -4737,6 +5183,7 @@ local function tags(from_resume)
                 end
             end
         end
+
         return entries
     end
 
@@ -4949,13 +5396,11 @@ local function select(items, opts, on_choice)
 
     local spec = {
         ['sink*'] = function(lines)
-            local choice = lines[1] and tonumber(lines[1]:match('^(%d+)%.')) or nil
+            local choice = lines[1] and tonumber(lines[1]:match('^%s*(%d+)%.')) or nil
             on_choice(choice and items[choice] or nil, choice)
         end,
         options = get_fzf_opts(nil, {
             '--no-multi',
-            '--nth',
-            '1',
             '--prompt',
             title .. '> ',
             '--preview-window',
@@ -5053,7 +5498,7 @@ function M.fzf(entries, action_map, opts)
                 extra = keys,
                 include_defaults = false,
             }),
-        }, opts)),
+        }, opts), false),
     }
 
     local function source()
@@ -5063,86 +5508,6 @@ function M.fzf(entries, action_map, opts)
     fzf(spec, source)
 end
 
---------------------------------------------------------------------------------
--- Switch finders
---------------------------------------------------------------------------------
-
--- Tree files: list files in given commits
-
-local function tree_files(from_resume)
-
-    local path = vim.fn.stdpath('cache') .. '/fzf-selected-commits'
-    local commits = read_file(path)
-    local commits_str = table.concat(commits, ' ')
-
-    local escaped_git_root = shellescape(fzf_ctx.origin_git_root)
-
-    -- Each entry: <icon> <relative_path>\t<relative_path>\t<absolute_path>
-    local cmd = " \
-        printf '%s\n' " .. commits_str .. " | \
-        while IFS= read -r treeish; do \
-            git -C " .. escaped_git_root .. " -c core.quotePath=false diff-tree --root --diff-merges=first-parent --no-commit-id --name-only \"$treeish\" -r; \
-        done | sort -u | \
-        while IFS= read -r relpath; do \
-            printf '%s\t%s\n' \"$relpath\" " .. escaped_git_root .. "/\"$relpath\" \
-        done | " .. format_entries_cmd('git_lsfiles_fullname') .. " \
-    "
-
-    local spec = {
-        ['sink*'] = files_sink,
-        options = get_fzf_opts(from_resume, {
-            '--delimiter',
-            '\t',
-            '--with-nth',
-            '1',
-            '--accept-nth',
-            '3',
-            '--prompt',
-            'Files in ' .. commits_str .. '> ',
-            '--header',
-            ':: ALT-O (open in browser)',
-            '--expect',
-            expect_keys(),
-            '--preview',
-            " \
-            diff_output=$( \
-                git --literal-pathspecs -C " .. escaped_git_root
-                    .. " -c core.quotePath=false diff --no-ext-diff --color=always -- {3} | "
-                    .. diff_pager .. " \
-            ); \
-            if [[ -n $diff_output ]]; then \
-                printf '%s\\n' \"$diff_output\"; \
-            else \
-                " .. fzf_previewer .. " {3}; \
-            fi \
-            ",
-            '--bind',
-            make_label_bind('{1}'),
-            '--bind',
-            'alt-o:execute-silent( \
-                open-giturl file {2} \
-            )',
-        }),
-    }
-
-    fzf(spec, cmd)
-end
-
-function switches.tree_files()
-    run(tree_files)
-end
-
--- Branch commits: list commits in the given branch
-
-function switches.branch_commits()
-    local path = vim.fn.stdpath('cache') .. '/fzf-selected-branch'
-    local branch = read_file(path)[1]
-
-    run(function(from_resume)
-        git_commits(from_resume, branch)
-    end)
-end
-
 M.actions = actions
-M.switches = switches
+
 return M

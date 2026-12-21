@@ -655,7 +655,8 @@ vim.api.nvim_create_autocmd('VimLeavePre', {
 ---Launch fzf with entries from a shell command or an entry builder
 ---@param spec table The spec dictionary for fzf#run(). See: https://github.com/junegunn/fzf/blob/master/README-VIM.md
 ---@param source string|fun(number) Shell command or function
-local function fzf(spec, source)
+---@param allow_empty? boolean Whether to invoke the sink with an empty result
+local function fzf(spec, source, allow_empty)
     local session_id = next_session_id()
 
     -- Don't update the origin state if the finder is launched from another finder (e.g., switching
@@ -683,7 +684,20 @@ local function fzf(spec, source)
         return
     end
 
+    -- Fzf may invoke sink* with an empty result when no items match. Skip such results unless the
+    -- caller explicitly needs them.
+    local sink = spec['sink*']
+
+    if sink and not allow_empty then
+        spec['sink*'] = function(lines)
+            if #lines > 0 then
+                sink(lines)
+            end
+        end
+    end
+
     local on_exit = spec.exit
+
     spec.exit = function(code)
         if is_active_session(session_id) then
             fzf_ctx.session_active = false
@@ -5499,7 +5513,7 @@ local function select(items, opts, on_choice)
     local prev_layout = vim.g.fzf_layout
     vim.g.fzf_layout = theme.make_select_layout(#items)
 
-    fzf(spec, ui_select_source)
+    fzf(spec, ui_select_source, true)
 
     vim.g.fzf_layout = prev_layout
 end

@@ -1336,7 +1336,7 @@ local function select(tabpage, opts)
     end
 
     local location = { -- lsp.Location
-        uri = vim.uri_from_bufnr(state.source_bufnr),
+        uri = vim.uri.from_buf(state.source_bufnr),
         range = jump.selection_range,
     }
 

@@ -79,7 +79,8 @@ delta=(
 )
 
 if [[ -n ${DELTA_OPTS:-} ]]; then
-    delta+=("$DELTA_OPTS")
+    read -r -a delta_opts <<< "$DELTA_OPTS"
+    delta+=("${delta_opts[@]}")
 fi
 
 # This script file is also used for fzf preview by passing in the current entry.
@@ -136,6 +137,7 @@ fzf \
 --preview "$self --preview {s2} {s3}" \
 --preview-window down,60% \
 --prompt="Git Status> " \
+--bind 'focus:transform-preview-label:echo [ {s1} ]' \
 --bind "ctrl-/:change-preview-window(right,60%|hidden|)+refresh-preview" \
 --bind "ctrl-l:execute-silent(
     $git_str add -- {+s2}

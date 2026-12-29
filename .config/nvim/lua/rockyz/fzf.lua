@@ -6,11 +6,32 @@
 --
 -- Structure:
 --
--- run() ---> finder() ---> build spec ---> fzf(spec, cmd)
---                             |
---                             |----------> fzf(spec, xxx_source)
---                                           |
---                                           |---> xxx_source() ---> emit(entries) ---> open_pipe() ---> write(entries)
+-- run(finder, from_resume)
+--  |
+--  |---> finder(from_resume)
+--           |
+--           |---> build spec ---> fzf(spec, source, opts)
+--                                  |
+--                                  |---> (1). shell command
+--                                  |
+--                                  |---> (2). Lua source(session_id)
+--                                                   |
+--                                                   |---> emit(entries) ---> open_pipe() ---> write(entries)
+--
+-- Resume and query caching:
+--
+-- * run() caches the last launched finder. M.resume() re-runs it with from_resume = true.
+-- * get_fzf_opts() enables --print-query and captures abort keys via --expect by default.
+-- * fzf() extracts and caches the final query before dispatching the sink. Cancellation preserves
+--   the query without invoking the finder-specific sink.
+-- * For regular finders, get_fzf_opts() restores the cached query via --query on resume.
+-- * Finders with specialized query state can override the default caching behavior through
+--   LaunchOpts.save_query.
+-- * Live grep caches both the RG and FZF queries and the active mode in memory. A session-local
+--   swap file holds only the inactive query and its mode while fzf is running, and is discarded
+--   after the session ends.
+-- * Non-resumable finders (e.g., vim.ui.select and M.fzf()) disable query caching by passing false
+--   as the third argument to get_fzf_opts().
 --
 -- How to add a new finder
 --
@@ -56,12 +77,17 @@
 -- local function demo_finder(from_resume)
 --     local spec = {
 --         ['sink*'] = function(lines)
---             -- If fzf's --expect is specified (note: we don't need to specify enter key explicitly):
---             --     lines[1]: the pressed key (empty string for enter key if it's not specified in
---             --             expect option)
---             --     lines[2..]: the selected entries
---             -- If --expect is not specified, this function will be invoked once enter is pressed:
---             --     lines: selected entries
+--             -- The common fzf() wrapper extracts the query and normalizes the output.
+--             --
+--             -- If the finder explicitly specifies --expect:
+--             --     lines[1]: the pressed key (empty string on ENTER if not listed in --expect)
+--             --     lines[2..]: the selected entries.
+--             --
+--             -- Otherwise:
+--             --     lines: the selected entries (plus any fields emitted by print() actions)
+--             --
+--             -- The final query is available as an optional second argument: sink(lines, query).
+--             -- To use a default abort key as an action key, explicitly list it in --expect.
 --         end,
 --         options = get_fzf_opts(from_resume, {
 --             --
@@ -390,16 +416,20 @@ local function setqflist(what, is_local, action)
     vim.cmd('silent wincmd p')
 end
 
-local cached_fzf_query = vim.fn.tempname() -- Cache the last fzf query
-local cached_rg_query = vim.fn.tempname() -- Cache the last rg query (for live greps)
+local cached_query = '' -- Cache the last query for regular finders
+local resume_abort_keys = { 'esc', 'ctrl-c', 'ctrl-g', 'ctrl-q' }
+local resume_abort_expect = table.concat(resume_abort_keys, ',')
 
-local live_grep_tempfile_paths = {
-    [cached_fzf_query] = true,
-    [cached_rg_query] = true,
+-- Cache the resume state of the last live grep finder
+local live_grep_state = {
+    mode = 'RG',
+    rg_query = '',
+    fzf_query = '',
 }
 
--- Record whether Rg is in fzf mode or not
-local in_fzf_mode = ''
+-- Temporary storage for the inactive query while live grep is running
+---@type string?
+local live_grep_swapfile
 
 local cached_finder -- Cache the last executed fzf finder
 
@@ -422,25 +452,30 @@ local common_opts = {
 ---@param cache_query? boolean
 ---@return string[]
 local function get_fzf_opts(from_resume, extra, cache_query)
-    extra = extra or {}
     local fzf_opts = vim.deepcopy(common_opts)
 
     if cache_query ~= false then
         vim.list_extend(fzf_opts, {
-            -- Cache the query for fzf resume
-            '--bind',
-            'result:execute-silent(printf "%s\\n" {q} > ' .. cached_fzf_query .. ')',
+            '--print-query',
+            -- Use --expect to capture abort keys so that fzf still outputs the query when the user
+            -- cancels the finder
+            '--expect',
+            resume_abort_expect,
         })
     end
 
-    -- When the finder is called by fzf resume, use the fzf's start event to fetch the cached query
-    if from_resume then
-        fzf_opts = vim.list_extend(fzf_opts, {
-            '--bind',
-            'start:transform-query:cat ' .. cached_fzf_query,
+    vim.list_extend(fzf_opts, extra or {})
+
+    -- Append the cached query after extra options so that it takes precedence over any initial
+    -- query supplied by the finder
+    if from_resume and cache_query ~= false then
+        vim.list_extend(fzf_opts, {
+            '--query',
+            cached_query,
         })
     end
-    return vim.list_extend(fzf_opts, extra)
+
+    return fzf_opts
 end
 
 ---@param label string|fun(): string
@@ -522,10 +557,12 @@ local function clear_qf_history_tempfiles()
     end
 end
 
-local function clear_live_grep_tempfiles()
-    for path in pairs(live_grep_tempfile_paths) do
-        vim.uv.fs_unlink(path)
-        live_grep_tempfile_paths[path] = nil
+---@param path string
+local function clear_live_grep_swapfile(path)
+    vim.uv.fs_unlink(path)
+
+    if live_grep_swapfile == path then
+        live_grep_swapfile = nil
     end
 end
 
@@ -648,15 +685,24 @@ vim.api.nvim_create_autocmd('VimLeavePre', {
         end
 
         clear_qf_history_tempfiles()
-        clear_live_grep_tempfiles()
+
+        if live_grep_swapfile then
+            clear_live_grep_swapfile(live_grep_swapfile)
+        end
     end,
 })
+
+---@class rockyz.fzf.LaunchOpts
+---@field allow_empty? boolean Whether to invoke the sink with an empty result
+---@field save_query? fun(query: string) Override the default query caching behavior
 
 ---Launch fzf with entries from a shell command or an entry builder
 ---@param spec table The spec dictionary for fzf#run(). See: https://github.com/junegunn/fzf/blob/master/README-VIM.md
 ---@param source string|fun(number) Shell command or function
----@param allow_empty? boolean Whether to invoke the sink with an empty result
-local function fzf(spec, source, allow_empty)
+---@param opts? rockyz.fzf.LaunchOpts
+local function fzf(spec, source, opts)
+    opts = opts or {}
+
     local session_id = next_session_id()
 
     -- Don't update the origin state if the finder is launched from another finder (e.g., switching
@@ -684,14 +730,60 @@ local function fzf(spec, source, allow_empty)
         return
     end
 
-    -- Fzf may invoke sink* with an empty result when no items match. Skip such results unless the
-    -- caller explicitly needs them.
+    ---@type (fun(lines: string[], query?: string))?
     local sink = spec['sink*']
 
-    if sink and not allow_empty then
+    if sink then
+        local options = spec.options or {}
+        local has_print_query = vim.tbl_contains(options, '--print-query')
+        local cache_query = vim.tbl_contains(options, resume_abort_expect)
+
+        -- Identify the finder-specific --expect keys to distinguish them from the keys added solely
+        -- for capturing the query on cancellation
+        local finder_expect
+        if cache_query then
+            for i, opt in ipairs(options) do
+                if opt == '--expect' and options[i + 1] ~= resume_abort_expect then
+                    finder_expect = vim.split(options[i + 1], ',', { plain = true })
+                    break
+                end
+            end
+        end
+
         spec['sink*'] = function(lines)
-            if #lines > 0 then
-                sink(lines)
+            -- With --print-query, fzf prepends the query to its output.
+            local query = has_print_query and table.remove(lines, 1) or nil
+
+            if cache_query and query ~= nil then
+
+                -- Allow finders with specialized query state (e.g., Live Grep) to override the default query
+                -- caching behavior
+                if opts.save_query then
+                    opts.save_query(query)
+                elseif session_id == fzf_ctx.cur_session_id then
+                    -- Only the latest session can update the default query cache
+                    cached_query = query
+                end
+
+                local key = lines[1]
+
+                -- Treat an abort key as cancellation only if the finder does not explicitly use it
+                -- as an action key
+                if vim.tbl_contains(resume_abort_keys, key)
+                    and not vim.tbl_contains(finder_expect or {}, key) then
+                    return
+                end
+
+                -- Remove the extra key field if the finder did not originally specify --expect,
+                -- preserving its original sink input format.
+                if not finder_expect then
+                    table.remove(lines, 1)
+                end
+            end
+
+            -- Check for empty results after removing the query
+            if opts.allow_empty or #lines > 0 then
+                sink(lines, query)
             end
         end
     end
@@ -2535,115 +2627,6 @@ end
 -- * RG mode (fzf will be just an interactive interface for RG)
 -- * FZF mode (fzf will be the fuzzy finder for the current results of RG)
 
----Generate the fzf options for rg and fzf integration
----@param rg string The final rg command
----@param rg_query string The initial query for rg
----@param path string File or directory for rg to search
----@param prompt string Fzf prompt string
----@param extra_opts? string[] Extra fzf options
----@param from_resume? boolean Whether the finder is called from fzf resume
----@return string[] Fzf options for live grep
-local function build_live_grep_opts(rg, rg_query, path, prompt, extra_opts, from_resume)
-    extra_opts = extra_opts or {}
-    local escaped_path = path == '' and '' or shellescape(path)
-
-    if not from_resume then
-        clear_live_grep_tempfiles()
-
-        cached_rg_query = vim.fn.tempname()
-        live_grep_tempfile_paths[cached_rg_query] = true
-
-        cached_fzf_query = vim.fn.tempname()
-        live_grep_tempfile_paths[cached_fzf_query] = true
-
-        in_fzf_mode = vim.fn.tempname() -- tempfile to record whether it is currently in fzf mode
-        live_grep_tempfile_paths[in_fzf_mode] = true
-    end
-
-    local is_fzf_mode = vim.uv.fs_stat(in_fzf_mode)
-    local mode = is_fzf_mode and 'FZF' or 'RG'
-
-    -- Initial rg query
-    if from_resume and vim.uv.fs_stat(cached_rg_query) then
-        rg_query = '"$(cat ' .. cached_rg_query .. ')"'
-    else
-        rg_query = shellescape(rg_query)
-    end
-
-    -- Initial fzf query
-    local set_query = ''
-    if from_resume then
-        set_query = string.format(
-            '+transform-query(cat %s)',
-            is_fzf_mode and cached_fzf_query or cached_rg_query
-        )
-    end
-
-    -- Unbind the change event if it is called by fzf resume and rg's initial mode is fzf mode
-    local unbind_change = ''
-    if from_resume and is_fzf_mode then
-        unbind_change = '+unbind(change)'
-    end
-
-    -- Print quickfix title used in winbar of quickfix window
-    -- E.g., "Live Grep: Rg Query foo | Fzf Query bar"
-    local print_qf_title = 'transform(rg_query=$(cat '
-        .. cached_rg_query .. '); rg_query=${rg_query:-[empty]}; fzf_query=$(cat '
-        .. cached_fzf_query .. '); fzf_query=${fzf_query:-[empty]}; echo "print('
-        .. prompt .. ': Rg Query $rg_query | Fzf Query $fzf_query)")'
-
-    local opts = vim.list_extend(vim.deepcopy(common_opts), {
-        '--ansi',
-        '--multi',
-        '--prompt',
-        string.format('%s [%s]> ', prompt, mode),
-        '--bind',
-        'start:reload(' .. rg .. ' ' .. rg_query .. ' ' .. escaped_path .. ')' .. set_query .. unbind_change,
-        '--bind',
-        'change:reload:' .. rg .. ' {q} ' .. escaped_path .. ' || true',
-        '--bind',
-        -- Cache the query into the specific tempfile based on the current mode
-        'result:execute-silent([[ ! $FZF_PROMPT =~ FZF ]] && printf "%s\\n" {q} > '
-            .. cached_rg_query .. ' || printf "%s\\n" {q} > '
-            .. cached_fzf_query .. ')',
-        '--bind',
-        'alt-m:transform:\
-        [[ ! $FZF_PROMPT =~ FZF ]] && { \
-            touch ' .. in_fzf_mode .. '; \
-            echo "unbind(change)+change-prompt(' .. prompt .. ' [FZF]> )+enable-search+transform-query(cat ' .. cached_fzf_query .. ')"; \
-        } || { \
-            rm ' .. in_fzf_mode .. '; \
-            echo "change-prompt(' .. prompt .. ' [RG]> )+disable-search+transform-query(cat ' .. cached_rg_query .. ')+reload(' .. rg .. ' \\{q} ' .. escaped_path .. ' || true)+rebind(change)" \
-        }',
-        '--bind',
-        make_label_bind(tildefy_home('{1}') .. ':{2}:{3}'),
-        '--delimiter',
-        grep_delimiter,
-        '--with-nth',
-        '{1}:{2}:{3}:{4..}',
-        '--header',
-        ':: ALT-M (toggle FZF mode and RG mode), CTRL-Q (send to quickfix), CTRL-L (send to loclist)',
-        '--bind',
-        'enter:print()+accept,ctrl-x:print(ctrl-x)+accept,ctrl-v:print(ctrl-v)+accept,ctrl-t:print(ctrl-t)+accept',
-        '--bind',
-        'ctrl-l:print(ctrl-l)+' .. print_qf_title .. '+accept',
-        '--bind',
-        'ctrl-q:print(ctrl-q)+' .. print_qf_title .. '+accept',
-        '--bind',
-        'ctrl-/:change-preview-window(right,60%|hidden|)',
-        '--preview-window',
-        '+{2}-/2,down,45%',
-        '--preview',
-        bat_prefix .. ' --highlight-line {2} -- {1}',
-    })
-
-    if not is_fzf_mode then
-        table.insert(opts, '--disabled')
-    end
-
-    return vim.list_extend(opts, extra_opts)
-end
-
 -- Each grep entry: <filename><delimiter><lnum><delimiter><col><delimiter><text>
 -- Capture the first three fields and preserve the remaining text, which may contain the delimiter
 local grep_entry_pattern = '^' .. ('([^' .. grep_delimiter .. ']*)' .. grep_delimiter):rep(3) .. '(.*)$'
@@ -2722,14 +2705,178 @@ local function grep_sink(lines)
     end
 end
 
+---Reconstruct the resume state from the active and inactive queries
+---@param swapfile string
+---@param query string The final query of the active mode
+local function save_live_grep_state(swapfile, query)
+    if live_grep_swapfile ~= swapfile then
+        return
+    end
+
+    local inactive_query, inactive_mode =
+        io_utils.read_file(swapfile):match('^(.-)\n(%u+)\n$')
+
+    clear_live_grep_swapfile(swapfile)
+
+    if not inactive_query or (inactive_mode ~= 'RG' and inactive_mode ~= 'FZF') then
+        notify.warn('[FZF] Invalid Live Grep swap file')
+        return
+    end
+
+    -- The active mode is the opposite of the mode stored in the swap file
+    if inactive_mode == 'RG' then
+        live_grep_state.rg_query = inactive_query
+        live_grep_state.fzf_query = query
+        live_grep_state.mode = 'FZF'
+    else
+        live_grep_state.rg_query = query
+        live_grep_state.fzf_query = inactive_query
+        live_grep_state.mode = 'RG'
+    end
+end
+
+---Generate the quickfix title after both queries have been cached
+---@param prompt string
+---@return fun(lines: string[])
+local function make_live_grep_sink(prompt)
+    return function(lines)
+        if lines[1] == 'ctrl-q' or lines[1] == 'ctrl-l' then
+            local rg_query = live_grep_state.rg_query
+            local fzf_query = live_grep_state.fzf_query
+
+            local title = prompt
+                .. ': Rg Query ' .. (rg_query == '' and '[empty]' or rg_query)
+                .. ' | Fzf Query ' .. (fzf_query == '' and '[empty]' or fzf_query)
+
+            table.insert(lines, 2, title)
+        end
+
+        grep_sink(lines)
+    end
+end
+
+---Launch a live grep finder with RG and FZF search modes
+---@param rg string The rg command
+---@param path string File or directory for rg to search
+---@param prompt string Fzf prompt string
+---@param from_resume? boolean Whether the finder is called from fzf resume
+---@param extra_opts? string[] Extra fzf options
+local function launch_live_grep(rg, path, prompt, from_resume, extra_opts)
+    extra_opts = extra_opts or {}
+    local escaped_path = path == '' and '' or shellescape(path)
+
+    if not from_resume then
+        live_grep_state = {
+            mode = 'RG',
+            rg_query = '',
+            fzf_query = '',
+        }
+    end
+
+    local mode = live_grep_state.mode
+    local is_fzf_mode = mode == 'FZF'
+    local rg_query = live_grep_state.rg_query
+    local initial_query = is_fzf_mode and live_grep_state.fzf_query or rg_query
+
+    -- The swap file contains two lines: the inactive query and its mode
+    -- The active query is held by fzf itself
+    local inactive_query = is_fzf_mode and rg_query or live_grep_state.fzf_query
+    local inactive_mode = is_fzf_mode and 'RG' or 'FZF'
+
+    if live_grep_swapfile then
+        clear_live_grep_swapfile(live_grep_swapfile)
+    end
+
+    local swapfile = vim.fn.tempname()
+    live_grep_swapfile = swapfile
+    io_utils.write_file(swapfile, inactive_query .. '\n' .. inactive_mode .. '\n')
+
+    local escaped_swapfile = shellescape(swapfile)
+
+    -- Swap the active query with the inactive query stored in the swap file.
+    -- The old active query and its mode become the new inactive state.
+    local function swap_query(old_mode)
+        return 'transform-query(IFS= read -r query < ' .. escaped_swapfile
+            .. '; printf "%s\\n%s\\n" "$FZF_QUERY" ' .. old_mode .. ' > ' .. escaped_swapfile
+            .. '; printf "%s\\n" "$query")'
+    end
+
+    local to_fzf = 'unbind(change)+change-prompt(' .. prompt .. ' [FZF]> )+enable-search+'
+        .. swap_query('RG')
+
+    local to_rg = 'change-prompt(' .. prompt .. ' [RG]> )+disable-search+'
+        .. swap_query('FZF')
+        .. '+reload(' .. rg .. ' \\{q} ' .. escaped_path .. ' || true)+rebind(change)'
+
+    local toggle_bind = 'alt-m:transform:if [[ $FZF_PROMPT == *" [FZF]> " ]]; then printf "%s\\n" '
+        .. shellescape(to_rg) .. '; else printf "%s\\n" ' .. shellescape(to_fzf) .. '; fi'
+
+    local opts = get_fzf_opts(false, {
+        '--prompt',
+        string.format('%s [%s]> ', prompt, mode),
+        '--query',
+        initial_query,
+        '--bind',
+        'change:reload:' .. rg .. ' {q} ' .. escaped_path .. ' || true',
+        -- Save the active query before switching modes and restore the previously saved query of
+        -- the target mode
+        '--bind',
+        toggle_bind,
+        '--bind',
+        make_label_bind(tildefy_home('{1}') .. ':{2}:{3}'),
+        '--delimiter',
+        grep_delimiter,
+        '--with-nth',
+        '{1}:{2}:{3}:{4..}',
+        '--header',
+        ':: ALT-M (toggle FZF mode and RG mode), CTRL-Q (send to quickfix), CTRL-L (send to loclist)',
+        '--expect',
+        expect_keys({
+            extra = { 'ctrl-q', 'ctrl-l' },
+        }),
+        '--bind',
+        'ctrl-/:change-preview-window(right,60%|hidden|)',
+        '--preview-window',
+        '+{2}-/2,down,45%',
+        '--preview',
+        bat_prefix .. ' --highlight-line {2} -- {1}',
+    })
+
+    if is_fzf_mode then
+        vim.list_extend(opts, {
+            '--bind',
+            'start:unbind(change)',
+        })
+    else
+        table.insert(opts, '--disabled')
+    end
+
+    local spec = {
+        ['sink*'] = make_live_grep_sink(prompt),
+        options = vim.list_extend(opts, extra_opts),
+        exit = function(code)
+            -- On abnormal termination, fzf skips the sink.
+            -- Discard the swap file since no final query is available.
+            if code >= 2 then
+                clear_live_grep_swapfile(swapfile)
+            end
+        end,
+    }
+
+    -- Generate the initial RG results directly from the cached RG query
+    local source = rg .. ' ' .. shellescape(rg_query) .. ' ' .. escaped_path .. ' || true'
+
+    fzf(spec, source, {
+        save_query = function(query)
+            save_live_grep_state(swapfile, query)
+        end,
+    })
+end
+
 -- Live grep
 local function live_grep(from_resume)
     local rg_cmd = rg_prefix .. ' --'
-    local spec = {
-        ['sink*'] = grep_sink,
-        options = build_live_grep_opts(rg_cmd, '', '', 'Live Grep', {}, from_resume)
-    }
-    fzf(spec, rg_cmd)
+    launch_live_grep(rg_cmd, '', 'Live Grep', from_resume)
 end
 
 function M.live_grep()
@@ -2740,14 +2887,7 @@ end
 local function live_grep_nvim_config(from_resume)
     local rg_cmd = rg_prefix .. ' --glob=!minpac --'
     local path = vim.env.HOME .. '/.config/nvim'
-    local spec = {
-        ['sink*'] = grep_sink,
-        -- Instead of specify the path in rg command, we can set dir field in spec dict. fzf#run
-        -- will lcd to this dir.
-        -- dir = path,
-        options = build_live_grep_opts(rg_cmd, '', path, 'Nvim Config [LGrep]', {}, from_resume)
-    }
-    fzf(spec, rg_cmd)
+    launch_live_grep(rg_cmd, path, 'Nvim Config [LGrep]', from_resume)
 end
 
 function M.live_grep_nvim_config()
@@ -2758,20 +2898,18 @@ end
 local function live_grep_cur_buffer(from_resume)
     local rg_cmd = rg_prefix .. ' --'
     local filename = vim.api.nvim_buf_get_name(0)
+
     if #filename == 0 or not vim.uv.fs_stat(filename) then
         notify.warn('[FZF] Current buffer should be valid')
         return
     end
-    local spec = {
-        ['sink*'] = grep_sink,
-        options = build_live_grep_opts(rg_cmd, '', filename, 'Buffer [LGrep]', {
-            '--with-nth',
-            '{2}:{3}:{4..}',
-            '--header',
-            ':: Current Buf: ' .. vim.fn.expand('%:~:.'),
-        }, from_resume)
-    }
-    fzf(spec, rg_cmd)
+
+    launch_live_grep(rg_cmd, filename, 'Buffer [LGrep]', from_resume, {
+        '--with-nth',
+        '{2}:{3}:{4..}',
+        '--header',
+        ':: Current Buf: ' .. vim.fn.expand('%:~:.'),
+    })
 end
 
 function M.live_grep_current_buffer()
@@ -2802,8 +2940,7 @@ local function get_current_word(from_resume)
     cached_grep_word_rg_query = rg_query
 
     local spec = {
-        ['sink*'] = function(lines)
-            local fzf_query = table.remove(lines, 1) or ''
+        ['sink*'] = function(lines, fzf_query)
             local key = lines[1]
             if key == 'ctrl-q' or key == 'ctrl-l' then
                 local title = 'Word Grep: [Word/Selection] '
@@ -2814,7 +2951,6 @@ local function get_current_word(from_resume)
             grep_sink(lines)
         end,
         options = get_fzf_opts(from_resume, {
-            '--print-query',
             '--delimiter',
             grep_delimiter,
             '--with-nth',
@@ -2827,14 +2963,12 @@ local function get_current_word(from_resume)
             bat_prefix .. ' --highlight-line {2} -- {1}',
             '--header',
             ':: Word/Selection: ' .. ansi_string(rg_query, 'FzfRgQuery'),
+            '--expect',
+            expect_keys({
+                extra = { 'ctrl-q', 'ctrl-l' },
+            }),
             '--bind',
             make_label_bind('{1}:{2}:{3}'),
-            '--bind',
-            'enter:print()+accept,ctrl-x:print(ctrl-x)+accept,ctrl-v:print(ctrl-v)+accept,ctrl-t:print(ctrl-t)+accept',
-            '--bind',
-            'ctrl-q:print(ctrl-q)+accept',
-            '--bind',
-            'ctrl-l:print(ctrl-l)+accept',
             '--bind',
             'ctrl-/:change-preview-window(right,60%|hidden|)',
         }),
@@ -4042,11 +4176,7 @@ local function git_commits(from_resume, branch, state, on_back)
     end
 
     local spec = {
-        ['sink*'] = function(lines)
-            -- With --print-query and --expect, fzf returns the query first, followed by the pressed
-            -- key and the selected commit hashes.
-            local query = table.remove(lines, 1) or ''
-
+        ['sink*'] = function(lines, query)
             if lines[1] == 'alt-b' and on_back then
                 vim.schedule(on_back)
                 return
@@ -4103,7 +4233,6 @@ local function git_commits(from_resume, branch, state, on_back)
             prompt .. '> ',
             '--query',
             state.query or '',
-            '--print-query',
             '--header',
             ':: ENTER (checkout commit), CTRL-Y (yank commits), ALT-O (open in browser)\n' ..
             ':: ALT-F (list files)' .. (on_back and ', ALT-B (back to the previous finder)' or ''),
@@ -4258,8 +4387,7 @@ local function git_branches(from_resume, state)
     echo $branch \
     '
     local spec = {
-        ['sink*'] = function(lines)
-            local query = table.remove(lines, 1) or ''
+        ['sink*'] = function(lines, query)
             local key = lines[1]
 
             if key == '' then
@@ -4362,7 +4490,6 @@ local function git_branches(from_resume, state)
             state.all and 'Git Branches [ALL]> ' or 'Git Branches> ',
             '--query',
             state.query or '',
-            '--print-query',
             '--header',
             ':: ENTER (checkout), ALT-BS (delete branches), ALT-O (open in browser)\n' ..
             ':: ALT-C (list commits), ALT-A (toggle local/all branches), CTRL-Y (copy branch name)',
@@ -4880,10 +5007,7 @@ local function git_each_ref(from_resume, state)
     local all_refs_cmd = "git -C " .. escaped_root_dir .. " for-each-ref " .. cmd_opts .. " | column -ts$'\\t'"
 
     local spec = {
-        ['sink*'] = function(lines)
-            -- With --print-query and print() actions, fzf returns the query first, followed by the
-            -- action identifier and selected refs.
-            local query = table.remove(lines, 1) or ''
+        ['sink*'] = function(lines, query)
             local key = lines[1]
             if key == 'ctrl-y' then
                 -- CTRL-Y to copy refs
@@ -4934,7 +5058,6 @@ local function git_each_ref(from_resume, state)
             state.all and 'Git Each Ref [ALL]> ' or 'Git Each Ref> ',
             '--query',
             state.query or '',
-            '--print-query',
             '--header',
             ':: ALT-A (toggle local/all), ALT-E (examine in tabpage), ALT-O (open in browser)\n' ..
             ':: CTRL-Y (copy refs), CTRL-ALT-Y (copy refs without remote prefix), ALT-D (diff ref...HEAD)',
@@ -5513,7 +5636,7 @@ local function select(items, opts, on_choice)
     local prev_layout = vim.g.fzf_layout
     vim.g.fzf_layout = theme.make_select_layout(#items)
 
-    fzf(spec, ui_select_source, true)
+    fzf(spec, ui_select_source, { allow_empty = true })
 
     vim.g.fzf_layout = prev_layout
 end

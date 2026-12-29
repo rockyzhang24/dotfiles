@@ -34,6 +34,7 @@ vim.opt.fillchars = {
 vim.o.foldcolumn = '1'
 vim.o.foldlevel = 99
 vim.o.foldlevelstart = 99
+vim.o.formatlistpat = [[^\s*\%([-*+]\|\d\+[.)]\)\s\+]] -- *, -, +, and numbers
 -- vim.opt.guicursor = 'i:block' -- Use block cursor in insert mode
 vim.o.ignorecase = true
 vim.o.inccommand = 'split'

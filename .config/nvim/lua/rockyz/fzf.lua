@@ -1058,7 +1058,9 @@ function actions.delete_buffers(selection_file, protected_bufnr)
     end
 end
 
-local function buffers_build_entries()
+---@param current_bufnr integer
+---@param alternate_bufnr integer
+local function buffers_build_entries(current_bufnr, alternate_bufnr)
     local max_bufnr = 0
     local bufinfo_list = {}
 
@@ -1069,7 +1071,16 @@ local function buffers_build_entries()
         end
     end
 
+    -- Always place the original current buffer first, even when multiple buffers have identical
+    -- lastused values.
     table.sort(bufinfo_list, function(a, b)
+        local a_is_current = a.bufnr == current_bufnr
+        local b_is_current = b.bufnr == current_bufnr
+
+        if a_is_current ~= b_is_current then
+            return a_is_current
+        end
+
         return a.lastused > b.lastused
     end)
 
@@ -1082,9 +1093,6 @@ local function buffers_build_entries()
     local max_bufnr_width = #ansi_string('', hls.bufnr) + #tostring(max_bufnr) + 2
 
     local entries = {}
-
-    local current_bufnr = vim.api.nvim_get_current_buf()
-    local alternate_bufnr = vim.fn.bufnr('#')
 
     for _, bufinfo in ipairs(bufinfo_list) do
         local bufnr = bufinfo.bufnr
@@ -1113,16 +1121,20 @@ local function buffers_build_entries()
         )
         table.insert(entries, entry)
     end
+
     return entries
 end
 
-function M.buffers_source()
-    local entries = buffers_build_entries()
+---@param current_bufnr integer
+---@param alternate_bufnr integer
+function M.buffers_source(current_bufnr, alternate_bufnr)
+    local entries = buffers_build_entries(current_bufnr, alternate_bufnr)
     emit(entries)
 end
 
 local function buffers(from_resume)
-    local protected_bufnr = vim.api.nvim_get_current_buf()
+    local current_bufnr = vim.api.nvim_get_current_buf()
+    local alternate_bufnr = vim.fn.bufnr('#')
     local spec = {
         ['sink*'] = function(lines)
             local key = lines[1]
@@ -1160,16 +1172,24 @@ local function buffers(from_resume)
             make_label_bind('{4..}'),
             '--bind',
             "alt-bs:execute-silent(" ..
-                remote_call('actions.delete_buffers', string.format("'{+f}', %d", protected_bufnr)) .. " \
+                remote_call(
+                    'actions.delete_buffers',
+                    string.format("'{+f}', %d", current_bufnr)
+                ) .. " \
             )+reload( \
                 cat " .. fifo_path .. " \
             )+execute-silent(" ..
-                remote_call('buffers_source') .. " \
+                remote_call(
+                    'buffers_source',
+                    string.format('%d, %d', current_bufnr, alternate_bufnr)
+                ) .. " \
             )",
         }),
     }
 
-    fzf(spec, M.buffers_source)
+    fzf(spec, function()
+        M.buffers_source(current_bufnr, alternate_bufnr)
+    end)
 end
 
 function M.buffers()
@@ -1181,32 +1201,33 @@ end
 -- (Shout out to @kevinhwang91)
 --------------------------------------------------------------------------------
 
-local function get_bufinfo_list()
+---@param current_bufnr integer
+---@param alternate_bufnr integer
+---@return string[] entries
+---@return string header_lines
+local function mru_build_entries(current_bufnr, alternate_bufnr)
+    local max_bufnr = 0
+    local buffer_names = {}
     local bufinfo_list = vim.fn.getbufinfo({ buflisted = 1 })
 
     table.sort(bufinfo_list, function(a, b)
         return a.lastused > b.lastused
     end)
 
-    return bufinfo_list
-end
-
-local function mru_build_entries()
-    local max_bufnr = 0
-    local buffer_names = {}
-    local current_bufnr = vim.api.nvim_get_current_buf()
-    local alternate_bufnr = vim.fn.bufnr('#')
-    local bufinfo_list = get_bufinfo_list()
     for _, b in ipairs(bufinfo_list) do
         buffer_names[b.name] = true
         if b.bufnr > max_bufnr then
             max_bufnr = b.bufnr
         end
     end
+
     local max_bufnr_digits = #tostring(math.max(max_bufnr, 1))
     local mru_list = mru.list()
     local entries = {}
+    local current_entry
+
     local buffer_entry_fmt = '%s\t%s\t%s\t%s[%s] %s'
+
     for _, b in ipairs(bufinfo_list) do
         local bufnr = b.bufnr
         local buftype = vim.bo[bufnr].buftype
@@ -1237,11 +1258,17 @@ local function mru_build_entries()
             -- Entry: <fullname>\t<lnum>\t<bufnr>\t<[bufnr]> <flag> <icon> <bufname>
             -- {4..} will be presented
             local entry = buffer_entry_fmt:format(name, lnum, bufnr, padding, bufnr_str, display_name)
-            table.insert(entries, entry)
+
+            if bufnr == current_bufnr then
+                current_entry = entry
+            else
+                entries[#entries + 1] = entry
+            end
         end
     end
 
     local mru_entry_fmt = '%s\t0\t0\t' .. (' '):rep(max_bufnr_digits + 2) .. ' %s'
+
     for _, f in ipairs(mru_list) do
         if not buffer_names[f] then
             local icon = ansi_devicon(f)
@@ -1253,18 +1280,26 @@ local function mru_build_entries()
         end
     end
 
-    return entries
+    -- Pin the original current buffer to the header, since buffers visited within the same second
+    -- can have identical lastused values.
+    if current_entry then
+        table.insert(entries, 1, current_entry)
+    end
+
+    return entries, current_entry and '1' or '0'
 end
 
-function M.mru_source()
-    local entries = mru_build_entries()
+---@param current_bufnr integer
+---@param alternate_bufnr integer
+function M.mru_source(current_bufnr, alternate_bufnr)
+    local entries = mru_build_entries(current_bufnr, alternate_bufnr)
     emit(entries)
 end
 
 local function bufs_and_mru(from_resume)
     local current_bufnr = vim.api.nvim_get_current_buf()
-    local bufinfo_list = get_bufinfo_list()
-    local header_lines = #bufinfo_list > 0 and bufinfo_list[1].bufnr == current_bufnr and '1' or '0'
+    local alternate_bufnr = vim.fn.bufnr('#')
+    local entries, header_lines = mru_build_entries(current_bufnr, alternate_bufnr)
     local spec = {
         ['sink*'] = function(lines)
             -- ENTER/CTRL-X/CTRL-V/CTRL-T to switch to the buffer or edit the file
@@ -1315,11 +1350,17 @@ local function bufs_and_mru(from_resume)
             make_label_bind('{4..}'),
             '--bind',
             "alt-bs:execute-silent(" ..
-                remote_call('actions.delete_buffers', "'{+f}'") .. " \
+                remote_call(
+                    'actions.delete_buffers',
+                    string.format("'{+f}', %d", current_bufnr)
+                ) .. " \
             )+reload( \
                 cat " .. fifo_path .. " \
             )+execute-silent(" ..
-                remote_call('mru_source') .. " \
+                remote_call(
+                    'mru_source',
+                    string.format('%d, %d', current_bufnr, alternate_bufnr)
+                ) .. " \
             )",
             '--bind',
             "alt-f:execute-silent( \
@@ -1329,7 +1370,9 @@ local function bufs_and_mru(from_resume)
         }),
     }
 
-    fzf(spec, M.mru_source)
+    fzf(spec, function()
+        emit(entries)
+    end)
 end
 
 function M.mru()

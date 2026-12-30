@@ -109,26 +109,32 @@ end
 ---@param bufnr integer
 ---@param lsp_range lsp.Range
 ---@param offset_encoding 'utf-8'|'utf-16'|'utf-32'
----@return table Range converted from lsp.Range with byte-indexed characters
-local function lsp_range_to_vim_range(bufnr, lsp_range, offset_encoding)
-    local buf_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-    local start = lsp_range.start
-    local _end = lsp_range['end']
-    local start_line = buf_lines[start.line + 1] or ''
-    local end_line = buf_lines[_end.line + 1] or ''
+---@param lines_by_row table<integer, string>
+---@return table # Range converted from lsp.Range with byte-indexed characters
+local function lsp_range_to_vim_range(bufnr, lsp_range, offset_encoding, lines_by_row)
+    local function to_byteindex(position)
+        -- When on the first character, we can ignore the difference between byte and character
+        if position.character == 0 then
+            return 0
+        end
+
+        local line = lines_by_row[position.line]
+        if line == nil then
+            line = vim.api.nvim_buf_get_lines(bufnr, position.line, position.line + 1, false)[1] or ''
+            lines_by_row[position.line] = line
+        end
+
+        return vim.str_byteindex(line, offset_encoding, position.character, false)
+    end
+
     return {
         start = {
-            line = start.line,
-            -- When on the first character, we can ignore the difference between byte and character
-            character = start.character > 0
-                and vim.str_byteindex(start_line, offset_encoding, start.character, false)
-                or start.character,
+            line = lsp_range.start.line,
+            character = to_byteindex(lsp_range.start),
         },
         ['end'] = {
             line = lsp_range['end'].line,
-            character = _end.character > 0
-                and vim.str_byteindex(end_line, offset_encoding, _end.character, false)
-                or _end.character,
+            character = to_byteindex(lsp_range['end']),
         },
     }
 end
@@ -178,10 +184,15 @@ local function move_to_highlight(is_closer)
     ---@param result lsp.DocumentHighlight[]|nil
     local function on_result(_, result, ctx)
         local client = vim.lsp.get_client_by_id(ctx.client_id)
+
         if client then
             local offset_encoding = client.offset_encoding
+
+            -- Cache only the lines needed for this response to avoid repeated full buffer reads
+            local lines_by_row = {}
+
             for _, hl in ipairs(result or {}) do
-                local hl_range = lsp_range_to_vim_range(current_bufnr, hl.range, offset_encoding)
+                local hl_range = lsp_range_to_vim_range(current_bufnr, hl.range, offset_encoding, lines_by_row)
                 local cursor_inside_range = is_position_in_range(cursor_range.start, hl_range)
                 if
                     not cursor_inside_range
@@ -192,6 +203,7 @@ local function move_to_highlight(is_closer)
                     end
                 end
         end
+
         remaining = remaining - 1
     end
 

@@ -6,6 +6,7 @@
 local icons = require('rockyz.icons')
 local special_filetypes = require('rockyz.special_filetypes')
 local has_devicons, devicons = pcall(require, 'nvim-web-devicons')
+local diagnostic_utils = require('rockyz.utils.diagnostic')
 
 local M = {}
 
@@ -324,7 +325,7 @@ end
 ---Render diagnostic counts for the current buffer
 ---@return string
 function M.diagnostics()
-    local counts = vim.diagnostic.count(0)
+    local counts = diagnostic_utils.count(0)
     local enabled = vim.diagnostic.is_enabled({ bufnr = 0 })
 
     local items = {}

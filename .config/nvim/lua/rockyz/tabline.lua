@@ -10,6 +10,7 @@ local M = {}
 
 local icons = require('rockyz.icons')
 local special_filetypes = require('rockyz.special_filetypes')
+local diagnostic_utils = require('rockyz.utils.diagnostic')
 
 local has_devicons, devicons = pcall(require, 'nvim-web-devicons')
 
@@ -113,7 +114,7 @@ local function collect_diagnostic_counts(tabpage)
 
     for _, winid in ipairs(vim.api.nvim_tabpage_list_wins(tabpage)) do
         local bufnr = vim.api.nvim_win_get_buf(winid)
-        local counts = vim.diagnostic.count(bufnr)
+        local counts = diagnostic_utils.count(bufnr)
 
         local error = counts[vim.diagnostic.severity.ERROR] or 0
         local warn = counts[vim.diagnostic.severity.WARN] or 0

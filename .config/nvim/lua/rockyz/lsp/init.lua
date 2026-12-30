@@ -1,3 +1,5 @@
+local diagnostic_utils = require('rockyz.utils.diagnostic')
+
 local M = {}
 
 -- Diagnostic config
@@ -73,18 +75,13 @@ end
 ---Return the worst severity
 ---@return integer?
 local function diagnostic_worst_severity()
-    local has_warning = false
+    local counts = diagnostic_utils.count(0)
+    local severity = vim.diagnostic.severity
 
-    for _, d in ipairs(vim.diagnostic.get(0)) do
-        if d.severity == vim.diagnostic.severity.ERROR then
-            return vim.diagnostic.severity.ERROR
-        elseif d.severity == vim.diagnostic.severity.WARN then
-            has_warning = true
-        end
-    end
-
-    if has_warning then
-        return vim.diagnostic.severity.WARN
+    if counts[severity.ERROR] then
+        return severity.ERROR
+    elseif counts[severity.WARN] then
+        return severity.WARN
     end
 end
 

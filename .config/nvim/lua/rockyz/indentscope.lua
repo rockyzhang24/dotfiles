@@ -122,8 +122,8 @@ local current = {
     event_id = 0,
     -- The scope that has currently been rendered
     scope = {},
-    -- Whether a scope is currently rendered
-    is_drawn = false,
+    -- Metadata of the last successful render, or nil if no scope is rendered.
+    rendered = nil,
 }
 
 ---@param overrides? IndentScopeConfig
@@ -205,6 +205,48 @@ local function search_scope_boundary(line, indent, side, border_pos)
     return final_line
 end
 
+-- Reuse the last boundary search while moving within the same unchanged scope
+local boundary_cache = {}
+
+---@param line integer
+---@param indent integer
+---@param border_pos string
+---@return integer, integer
+local function get_scope_boundaries(line, indent, border_pos)
+    local bufnr = vim.api.nvim_get_current_buf()
+    local changedtick = vim.api.nvim_buf_get_changedtick(bufnr)
+    local tabstop, vartabstop = vim.bo.tabstop, vim.bo.vartabstop
+
+    if
+        boundary_cache.bufnr == bufnr
+        and boundary_cache.changedtick == changedtick
+        and boundary_cache.tabstop == tabstop
+        and boundary_cache.vartabstop == vartabstop
+        and boundary_cache.border_pos == border_pos
+        and boundary_cache.indent == indent
+        and line >= boundary_cache.top
+        and line <= boundary_cache.bottom
+        then
+            return boundary_cache.top, boundary_cache.bottom
+        end
+
+        local top = search_scope_boundary(line, indent, 'top', border_pos)
+        local bottom = search_scope_boundary(line, indent, 'bottom', border_pos)
+
+        boundary_cache = {
+            bufnr = bufnr,
+            changedtick = changedtick,
+            tabstop = tabstop,
+            vartabstop = vartabstop,
+            border_pos = border_pos,
+            indent = indent,
+            top = top,
+            bottom = bottom,
+        }
+
+        return top, bottom
+end
+
 -- Functions to get the scope borders given a scope body
 local border_resolvers = {
     ---@param body IndentScopeBody
@@ -253,8 +295,7 @@ local function get_scope(line, col, opts)
     if indent <= 0 then
         body.top, body.bottom, body.indent = 1, vim.fn.line('$'), line_indent
     else
-        body.top = search_scope_boundary(line, indent, 'top', opts.border_pos)
-        body.bottom = search_scope_boundary(line, indent, 'bottom', opts.border_pos)
+        body.top, body.bottom = get_scope_boundaries(line, indent, opts.border_pos)
         body.indent = indent
     end
 
@@ -279,6 +320,7 @@ end
 ---@return boolean
 local function scopes_are_equal(scope_1, scope_2)
     return scope_1.bufnr == scope_2.bufnr
+        and scope_1.winid == scope_2.winid
         and get_symbol_indent(scope_1) == get_symbol_indent(scope_2)
         and scope_1.body.top == scope_2.body.top
         and scope_1.body.bottom == scope_2.body.bottom
@@ -311,7 +353,7 @@ local function undraw_scope(opts)
         return
     end
     pcall(vim.api.nvim_buf_clear_namespace, current.scope.bufnr or 0, namespace, 0, -1)
-    current.is_drawn = false
+    current.rendered = nil
     current.scope = {}
 end
 
@@ -364,10 +406,17 @@ local function draw_scope(scope, opts)
     for l = scope.body.top, scope.body.bottom do
         vim.api.nvim_buf_set_extmark(bufnr, namespace, l - 1, 0, extmark_opts)
     end
-    current.is_drawn = true
+    current.rendered = {
+        leftcol = leftcol,
+        changedtick = vim.api.nvim_buf_get_changedtick(bufnr),
+        priority = opts.priority,
+    }
 end
 
 local function auto_draw(opts)
+    local render_id = current.event_id + 1
+    current.event_id = render_id
+
     if is_indentscope_disabled() then
         undraw_scope()
         return
@@ -377,12 +426,18 @@ local function auto_draw(opts)
     local conf = get_config()
     local scope = get_scope(nil, nil, conf)
 
-    if opts.lazy and current.is_drawn and scopes_are_equal(scope, current.scope) then
+    -- Skip redrawing when the existing extmarks still represent the scope correctly
+    local rendered = current.rendered
+    if
+        opts.lazy
+        and rendered
+        and scopes_are_equal(scope, current.scope)
+        and rendered.leftcol == vim.fn.winsaveview().leftcol
+        and rendered.changedtick == vim.api.nvim_buf_get_changedtick(scope.bufnr)
+        and rendered.priority == conf.priority
+    then
         return
     end
-
-    local render_id = current.event_id + 1
-    current.event_id = render_id
 
     local draw_opts = {
         event_id = current.event_id,
@@ -409,13 +464,15 @@ local function auto_draw(opts)
 end
 
 vim.api.nvim_create_augroup('rockyz.indentscope.draw', { clear = true })
-vim.api.nvim_create_autocmd({ 'CursorMoved', 'CursorMovedI', 'ModeChanged' }, {
+
+vim.api.nvim_create_autocmd({ 'CursorMoved', 'CursorMovedI', 'ModeChanged', 'WinScrolled' }, {
     group = 'rockyz.indentscope.draw',
     callback = function()
         auto_draw({ lazy = true })
     end,
 })
-vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI', 'TextChangedP', 'WinScrolled' }, {
+
+vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI', 'TextChangedP' }, {
     group = 'rockyz.indentscope.draw',
     callback = function()
         auto_draw()

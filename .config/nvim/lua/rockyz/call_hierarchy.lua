@@ -43,7 +43,7 @@
 ---@field pending integer
 ---
 ---Pending async jobs waiting for executing
----@field queue fun(done: function)[]
+---@field queue Queue
 ---
 ---Invalidates stale async responses
 ---@field version integer
@@ -62,6 +62,7 @@
 
 local icons = require('rockyz.icons')
 local notify = require('rockyz.utils.notify')
+local Queue = require('rockyz.utils.queue')
 
 local M = {}
 
@@ -110,7 +111,7 @@ local function new_state()
         view = {},
         inflight = {},
         pending = 0,
-        queue = {},
+        queue = Queue.new(),
         version = 0,
         ns = vim.api.nvim_create_namespace('rockyz.call_hierarchy.highlights'),
         root_params = nil,
@@ -320,8 +321,8 @@ end
 ---Run queued async jobs without exceeding max_concurrent
 ---@param state rockyz.CallHierarchyState
 local function run_next(state)
-    while state.pending < config.max_concurrent and #state.queue > 0 do
-        local job = table.remove(state.queue, 1)
+    while state.pending < config.max_concurrent and not state.queue:is_empty() do
+        local job = state.queue:pop()
         state.pending = state.pending + 1
         job(function()
             state.pending = math.max(0, state.pending - 1)
@@ -334,7 +335,7 @@ end
 ---@param state rockyz.CallHierarchyState
 ---@param fn fun(done: function)
 local function enqueue(state, fn)
-    state.queue[#state.queue + 1] = fn
+    state.queue:push(fn)
     run_next(state)
 end
 
@@ -464,9 +465,10 @@ local function insert_children(state, idx, parent, children)
         }
     end
 
-    for i = #entries, 1, -1 do
-        table.insert(state.view, idx + 1, entries[i])
-    end
+    -- Shift the remaining entries only once, then insert all children.
+    local view = state.view
+    table.move(view, idx + 1, #view, idx + #entries + 1)
+    table.move(entries, 1, #entries, idx + 1, view)
 
     -- idx is 1-based view index. In buffer API, idx means "after current line"
     set_lines(state, idx, idx, entries)
@@ -484,8 +486,16 @@ local function collapse_at(state, idx)
 
     local finish = subtree_end(state, idx)
 
-    for _ = idx + 1, finish - 1 do
-        table.remove(state.view, idx + 1)
+    -- Shift the remaining entries once, then clear the redundant tail.
+    local view = state.view
+    local last = #view
+    local removed = finish - idx - 1
+
+    if removed > 0 then
+        table.move(view, finish, last, idx + 1)
+        for i = last - removed + 1, last do
+            view[i] = nil
+        end
     end
 
     entry.node.expanded = false
@@ -614,7 +624,7 @@ local function prepare_root(state)
 
     state.view = {}
     state.inflight = {}
-    state.queue = {}
+    state.queue = Queue.new()
 
     redraw_all(state)
 
@@ -936,11 +946,10 @@ function M.expand_all(state)
     state = state or get_state()
     local version = state.version
 
-    ---@type rockyz.CallHierarchyEntry
-    local queue = {}
+    local queue = Queue.new()
 
     for _, entry in ipairs(state.view) do
-        queue[#queue + 1] = entry
+        queue:push(entry)
     end
 
     local active = 0
@@ -951,8 +960,8 @@ function M.expand_all(state)
             return
         end
 
-        while active < config.max_concurrent and #queue > 0 do
-            local entry = table.remove(queue, 1)
+        while active < config.max_concurrent and not queue:is_empty() do
+            local entry = queue:pop()
             local idx = find_entry_index_by_ref(state, entry)
             if not idx then
                 goto continue
@@ -1013,7 +1022,7 @@ function M.expand_all(state)
                 if #children > 0 then
                     local child_entries = insert_children(state, current_idx, entry, children)
                     for _, child_entry in ipairs(child_entries) do
-                        queue[#queue + 1] = child_entry
+                        queue:push(child_entry)
                     end
                 end
 
@@ -1035,9 +1044,6 @@ function M.refresh(state)
         notify.warn('[Call Hierarchy] Cannot refresh: source buffer is no longer valid')
         return
     end
-    state.inflight = {}
-    state.queue = {}
-
     prepare_root(state)
 end
 
@@ -1056,7 +1062,7 @@ local function reset_closed_hierarchy(state)
     state.buf = nil
     state.view = {}
     state.inflight = {}
-    state.queue = {}
+    state.queue = Queue.new()
 end
 
 ---@param state rockyz.CallHierarchyState

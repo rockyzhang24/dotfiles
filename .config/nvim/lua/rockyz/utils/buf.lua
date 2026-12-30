@@ -12,6 +12,23 @@ local M = {}
 ---@field filter? rockyz.bufdelete.Filter Return true for each buffer to delete
 ---@field wipe? boolean Wipe the buffer instead of deleting it
 
+---Return the most recently used listed buffer other than the one being deleted
+---@param bufnr integer
+---@return integer
+local function get_replacement_bufnr(bufnr)
+    local replacement_bufnr
+    local lastused = -1
+
+    for _, info in ipairs(vim.fn.getbufinfo({ buflisted = 1 })) do
+        if info.bufnr ~= bufnr and info.lastused > lastused then
+            replacement_bufnr = info.bufnr
+            lastused = info.lastused
+        end
+    end
+
+    return replacement_bufnr or vim.api.nvim_create_buf(true, false)
+end
+
 ---Delete a buffer:
 --- - either the current buffer if `bufnr` is not provided
 --- - or the buffer `bufnr` if it is a number
@@ -64,39 +81,26 @@ function M.bufdelete(opts)
         end
     end
 
-    -- Get the most recently used listed buffer that is not the one being deleted
-    local buffer_info = vim.fn.getbufinfo({ buflisted = 1 })
+    -- Resolve the fallback only when a window has no usable alternative buffer
+    local replacement_bufnr
 
-    ---@param buffer vim.fn.getbufinfo.ret.item
-    buffer_info = vim.tbl_filter(function(buffer)
-        return buffer.bufnr ~= bufnr
-    end, buffer_info)
-
-    table.sort(buffer_info, function(first, second)
-        return first.lastused > second.lastused
-    end)
-
-    local replacement_bufnr = buffer_info[1] and buffer_info[1].bufnr or vim.api.nvim_create_buf(true, false)
-
-    -- Replace the buffer in every window showing it, preferring the alternate buffer.
-    for _, winid in ipairs(vim.fn.win_findbuf(bufnr)) do
-        if vim.api.nvim_win_is_valid(winid) then
-            local replacement_for_window = replacement_bufnr
-
-            -- Prefer the alternate buffer for this window
-            vim.api.nvim_win_call(winid, function()
-                local alternate_bufnr = vim.fn.bufnr('#')
-                local has_alternate_buffer = alternate_bufnr > 0
-                    and alternate_bufnr ~= bufnr
-                    and vim.api.nvim_buf_is_valid(alternate_bufnr)
-                    and vim.bo[alternate_bufnr].buflisted
-
-                if has_alternate_buffer then
-                    replacement_for_window = alternate_bufnr
-                end
+    for _, winid in ipairs(vim.api.nvim_list_wins()) do
+        if vim.api.nvim_win_is_valid(winid) and vim.api.nvim_win_get_buf(winid) == bufnr then
+            local alternative_bufnr = vim.api.nvim_win_call(winid, function()
+                return vim.fn.bufnr('#')
             end)
 
-            vim.api.nvim_win_set_buf(winid, replacement_for_window)
+            if
+                alternative_bufnr > 0
+                and alternative_bufnr ~= bufnr
+                and vim.api.nvim_buf_is_valid(alternative_bufnr)
+                and vim.bo[alternative_bufnr].buflisted
+            then
+                vim.api.nvim_win_set_buf(winid, alternative_bufnr)
+            else
+                replacement_bufnr = replacement_bufnr or get_replacement_bufnr(bufnr)
+                vim.api.nvim_win_set_buf(winid, replacement_bufnr)
+            end
         end
     end
 

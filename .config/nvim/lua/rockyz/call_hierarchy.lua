@@ -377,13 +377,13 @@ local function load_children(state, node, cb)
         local success = client:request(method, { item = item }, function(err, result)
             done()
 
-            local callbacks = state.inflight[key] or {}
-            state.inflight[key] = nil
-
-            -- Drop stale responses after mode switch, close, or refresh
+            -- Drop stale responses before touching the current version's inflight requests
             if version ~= state.version then
                 return
             end
+
+            local callbacks = state.inflight[key] or {}
+            state.inflight[key] = nil
 
             -- Error is not equivalent to empty children
             -- Do not cache errors, so the user can retry
@@ -411,6 +411,10 @@ local function load_children(state, node, cb)
 
         if not success then
             done()
+
+            if version ~= state.version then
+                return
+            end
 
             local callbacks = state.inflight[key] or {}
             state.inflight[key] = nil

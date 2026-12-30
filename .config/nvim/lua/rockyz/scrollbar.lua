@@ -686,10 +686,13 @@ vim.api.nvim_create_autocmd({ 'WinResized', 'BufWinEnter', 'TabEnter' }, {
 
 vim.api.nvim_create_autocmd({ 'WinScrolled' }, {
     group = scrollbar_augroup,
-    callback = function(event)
-        local winid = tonumber(event.match)
-        if winid then
-            dirty.thumb[winid] = true
+    callback = function()
+        -- WinScrolled may report multiple windows, while event.match identifies only the first one.
+        for id in pairs(vim.v.event) do
+            local winid = tonumber(id)
+            if winid then
+                dirty.thumb[winid] = true
+            end
         end
         schedule_flush()
     end,

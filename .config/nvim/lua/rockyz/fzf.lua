@@ -271,7 +271,7 @@ vim.g.fzf_layout = theme.layout
 ---@field origin_tabpage? integer
 ---@field origin_git_root? string
 ---@field cwd? string
----@field cur_session_id integer
+---@field latest_session_id integer
 ---@field session_active boolean
 
 ---Context captured when fzf is launched
@@ -288,7 +288,7 @@ local fzf_ctx = {
     -- Working directory at launch time
     cwd = nil,
     -- Session ids are used to discard stale async callbacks from previous finders
-    cur_session_id = 0,
+    latest_session_id = 0,
     session_active = false,
 }
 
@@ -382,13 +382,13 @@ local function ansi_devicon(filename)
 end
 
 ---Handler for vim.system's error
----@param error string obj.stderr
----@param output string obj.stdout
-local function system_on_error(error, output)
-    notify.error({ error, output })
+---@param stderr string obj.stderr
+---@param stdout string obj.stdout
+local function notify_system_error(stderr, stdout)
+    notify.error({ stderr, stdout })
 end
 
-local function shortpath(path)
+local function format_dir_prompt(path)
     local short = vim.fn.fnamemodify(path, ':~:.')
     short = vim.fn.pathshorten(short)
     return short == '' and '~/' or (short:match('/$') and short or short .. '/')
@@ -492,7 +492,7 @@ end
 
 ---Bash command to replace $HOME with tilde
 ---@param path string
-local function tildefy_home(path)
+local function tildefy_home_expr(path)
     return '$(echo ' .. path .. ' | sed "s|^$HOME|~|")'
 end
 
@@ -537,17 +537,18 @@ local function expect_keys(opts)
     return table.concat(keys, ',')
 end
 
+---Start a new fzf session and return its ID
 ---@return integer
-local function next_session_id()
-    fzf_ctx.cur_session_id = fzf_ctx.cur_session_id + 1
+local function start_session()
+    fzf_ctx.latest_session_id = fzf_ctx.latest_session_id + 1
     fzf_ctx.session_active = true
-    return fzf_ctx.cur_session_id
+    return fzf_ctx.latest_session_id
 end
 
 ---@param session_id integer
 ---@return boolean
 local function is_active_session(session_id)
-    return fzf_ctx.session_active and session_id == fzf_ctx.cur_session_id
+    return fzf_ctx.session_active and session_id == fzf_ctx.latest_session_id
 end
 
 local function clear_qf_history_tempfiles()
@@ -669,7 +670,7 @@ end
 ---@param entries string[] Fzf entries
 ---@param is_multiline? boolean Whether each entry is a multiline item
 local function emit(entries, is_multiline)
-    local session_id = fzf_ctx.cur_session_id
+    local session_id = fzf_ctx.latest_session_id
     open_pipe(session_id, function()
         write(entries, is_multiline)
     end)
@@ -703,7 +704,7 @@ vim.api.nvim_create_autocmd('VimLeavePre', {
 local function fzf(spec, source, opts)
     opts = opts or {}
 
-    local session_id = next_session_id()
+    local session_id = start_session()
 
     -- Don't update the origin state if the finder is launched from another finder (e.g., switching
     -- to tree files finder from git commits finder)
@@ -760,7 +761,7 @@ local function fzf(spec, source, opts)
                 -- caching behavior
                 if opts.save_query then
                     opts.save_query(query)
-                elseif session_id == fzf_ctx.cur_session_id then
+                elseif session_id == fzf_ctx.latest_session_id then
                     -- Only the latest session can update the default query cache
                     cached_query = query
                 end
@@ -822,12 +823,12 @@ local function run(finder, from_resume)
         return
     end
 
-    local prev_session_id = fzf_ctx.cur_session_id
+    local prev_session_id = fzf_ctx.latest_session_id
 
     finder(from_resume)
 
     -- Only update the finder for resuming when it launched successfully
-    if fzf_ctx.cur_session_id ~= prev_session_id then
+    if fzf_ctx.latest_session_id ~= prev_session_id then
         cached_finder = finder
     end
 end
@@ -867,10 +868,11 @@ local function files_sink(lines)
     open_files(key, filepaths)
 end
 
+---Build a shell command to call a Lua function in the parent Neovim instance
 ---@param fn string
 ---@param arg? string Lua expression passed to the remote function
 ---@return string
-local function remote_call(fn, arg)
+local function remote_call_cmd(fn, arg)
     arg = arg or ''
     return string.format(
         "nvim --server $NVIM --remote-expr \"v:lua.require('rockyz.fzf').%s(%s)\"",
@@ -879,10 +881,10 @@ local function remote_call(fn, arg)
     )
 end
 
----@param filepath string
+---@param selection_file string
 ---@return string[]
-local function read_file(filepath)
-    return vim.split(io_utils.read_file(filepath), '\n', { trimempty = true })
+local function read_selection_file(selection_file)
+    return vim.split(io_utils.read_file(selection_file), '\n', { trimempty = true })
 end
 
 --------------------------------------------------------------------------------
@@ -893,7 +895,7 @@ local function files(from_resume)
     -- Each entry: <icon> <filename>\t<absolute_path>
     local fd_cwd_cmd = fd_prefix .. ' | ' .. format_entries_cmd('fd')
     local fd_home_cmd = 'cd "$HOME"; ' .. fd_prefix .. ' | ' .. format_entries_cmd('fd')
-    local prompt_cwd = shortpath(vim.uv.cwd())
+    local prompt_cwd = format_dir_prompt(vim.uv.cwd())
 
     local spec = {
         ['sink*'] = files_sink,
@@ -913,7 +915,7 @@ local function files(from_resume)
             '--header',
             ':: ALT-F (reveal in Finder), ALT-/ (toggle HOME/CWD)',
             '--bind',
-            make_label_bind(tildefy_home('{2}')),
+            make_label_bind(tildefy_home_expr('{2}')),
             '--bind',
             'alt-/:transform:[[ ! $FZF_PROMPT == "~/" ]] && {' ..
                 'echo "reload(' .. vim.fn.escape(fd_home_cmd, '"') .. ')+change-prompt(~/)";' ..
@@ -997,7 +999,7 @@ end
 -- Dotfiles
 --------------------------------------------------------------------------------
 
-local function dot_files(from_resume)
+local function dotfiles(from_resume)
     local git_cmd = 'ls-gitfiles dot | ' .. format_entries_cmd('ls_gitfiles')
 
     local spec = {
@@ -1040,7 +1042,7 @@ local function dot_files(from_resume)
 end
 
 function M.dotfiles()
-    run(dot_files)
+    run(dotfiles)
 end
 
 --------------------------------------------------------------------------------
@@ -1050,7 +1052,7 @@ end
 ---@param selection_file string Path to a temporary file containing the selected fzf entries
 ---@param protected_bufnr? integer
 function actions.delete_buffers(selection_file, protected_bufnr)
-    local lines = read_file(selection_file)
+    local lines = read_selection_file(selection_file)
 
     for _, line in ipairs(lines) do
         local fields = vim.split(line, '\t', { plain = true })
@@ -1177,14 +1179,14 @@ local function buffers(from_resume)
             make_label_bind('{4..}'),
             '--bind',
             "alt-bs:execute-silent(" ..
-                remote_call(
+                remote_call_cmd(
                     'actions.delete_buffers',
                     string.format("'{+f}', %d", current_bufnr)
                 ) .. " \
             )+reload( \
                 cat " .. fifo_path .. " \
             )+execute-silent(" ..
-                remote_call(
+                remote_call_cmd(
                     'buffers_source',
                     string.format('%d, %d', current_bufnr, alternate_bufnr)
                 ) .. " \
@@ -1355,14 +1357,14 @@ local function bufs_and_mru(from_resume)
             make_label_bind('{4..}'),
             '--bind',
             "alt-bs:execute-silent(" ..
-                remote_call(
+                remote_call_cmd(
                     'actions.delete_buffers',
                     string.format("'{+f}', %d", current_bufnr)
                 ) .. " \
             )+reload( \
                 cat " .. fifo_path .. " \
             )+execute-silent(" ..
-                remote_call(
+                remote_call_cmd(
                     'mru_source',
                     string.format('%d, %d', current_bufnr, alternate_bufnr)
                 ) .. " \
@@ -1527,7 +1529,7 @@ function actions.delete_marks(selection_file)
         return
     end
 
-    local lines = read_file(selection_file)
+    local lines = read_selection_file(selection_file)
 
     for _, line in ipairs(lines) do
         local fields = vim.split(line, '\t', { plain = true })
@@ -1666,11 +1668,11 @@ local function marks(from_resume)
             make_label_bind('{2}'),
             '--bind',
             "alt-bs:execute-silent(" ..
-                remote_call('actions.delete_marks', "'{+f}'") .. " \
+                remote_call_cmd('actions.delete_marks', "'{+f}'") .. " \
             )+reload( \
                 cat " .. fifo_path .. " \
             )+execute-silent(" ..
-                remote_call('marks_source') .. " \
+                remote_call_cmd('marks_source') .. " \
             )",
         })
     }
@@ -1688,7 +1690,7 @@ end
 
 ---@param selection_file string Path to a temporary file containing the selected fzf entries
 function actions.close_tabs(selection_file)
-    local lines = read_file(selection_file)
+    local lines = read_selection_file(selection_file)
 
     for _, line in ipairs(lines) do
         local fields = vim.split(line, '\t', { plain = true })
@@ -1720,14 +1722,14 @@ local function tabs_build_entries()
     end
 
     vim.api.nvim_win_call(win, function()
-        local cur_tab = vim.api.nvim_get_current_tabpage()
+        local current_tabpage = vim.api.nvim_get_current_tabpage()
         for idx, tid in ipairs(vim.api.nvim_list_tabpages()) do
             local filenames = {}
             -- Store winids in each tab. They are used for closing the tab via ALT-BS.
             local winids = {}
-            local cur_winid = vim.api.nvim_tabpage_get_win(tid)
-            local cur_bufname
-            local cur_lnum
+            local current_winid = vim.api.nvim_tabpage_get_win(tid)
+            local current_bufname
+            local current_lnum
             for _, winid in ipairs(vim.api.nvim_tabpage_list_wins(tid)) do
                 -- Only consider the normal windows and ignore the floating windows
                 if vim.api.nvim_win_get_config(winid).relative == '' then
@@ -1739,21 +1741,21 @@ local function tabs_build_entries()
                     end
                     local filename = vim.fn.fnamemodify(bufname, ':t')
                     -- Handle current window in each tab
-                    if winid == cur_winid then
-                        cur_bufname = bufname
-                        cur_lnum = vim.api.nvim_win_get_cursor(winid)[1]
+                    if winid == current_winid then
+                        current_bufname = bufname
+                        current_lnum = vim.api.nvim_win_get_cursor(winid)[1]
                         -- Mark the current window in a tab by a distinct color
                         filename = ansi_string(filename, 'DiagnosticOk')
                     end
                     table.insert(filenames, filename)
                 end
             end
-            -- Entry: <cur_bufname>\t<cur_lnum>\t<tid>\t<winids>\t<idx>:<filenames>
+            -- Entry: <current_bufname>\t<current_lnum>\t<tid>\t<winids>\t<idx>:<filenames>
             -- {5..} will be presented.
-            local entry = cur_bufname .. '\t' .. cur_lnum .. '\t' .. tid .. '\t' .. table.concat(winids, ',') .. '\t'
+            local entry = current_bufname .. '\t' .. current_lnum .. '\t' .. tid .. '\t' .. table.concat(winids, ',') .. '\t'
             .. idx .. ': ' .. table.concat(filenames, ', ')
             -- Indicator for current tab
-            if tid == cur_tab then
+            if tid == current_tabpage then
                 entry = entry .. ' ' .. icons.caret.left
             end
             table.insert(entries, entry)
@@ -1794,14 +1796,14 @@ local function tabs(from_resume)
             '--preview',
             'file={1}; [[ -f $file ]] && ' .. bat_prefix .. ' --highlight-line {2} -- $file || echo "No preview support!"',
             '--bind',
-            make_label_bind(tildefy_home('{1}')),
+            make_label_bind(tildefy_home_expr('{1}')),
             '--bind',
             "alt-bs:execute-silent(" ..
-                remote_call('actions.close_tabs', "'{+f}'") .. " \
+                remote_call_cmd('actions.close_tabs', "'{+f}'") .. " \
             )+reload( \
                 cat " .. fifo_path .. " \
             )+execute-silent(" ..
-                remote_call('tabs_source') .. " \
+                remote_call_cmd('tabs_source') .. " \
             )",
         }),
     }
@@ -1819,7 +1821,7 @@ end
 
 ---@param selection_file string Path to a temporary file containing the selected fzf entries
 function actions.delete_args(selection_file)
-    local lines = read_file(selection_file)
+    local lines = read_selection_file(selection_file)
 
     for _, line in ipairs(lines) do
         local fields = vim.split(line, '\t', { plain = true })
@@ -1853,7 +1855,7 @@ function M.args_source()
     emit(entries)
 end
 
-local function args(from_resume)
+local function arglist(from_resume)
     local spec = {
         ['sink*'] = function(lines)
             local key = lines[1]
@@ -1886,11 +1888,11 @@ local function args(from_resume)
             make_label_bind('{2}'),
             '--bind',
             "alt-bs:execute-silent(" ..
-                remote_call('actions.delete_args', "'{+f}'") .. " \
+                remote_call_cmd('actions.delete_args', "'{+f}'") .. " \
             )+reload( \
                 cat " .. fifo_path .. " \
             )+execute-silent(" ..
-                remote_call('args_source') .. " \
+                remote_call_cmd('args_source') .. " \
             )",
         }),
     }
@@ -1905,7 +1907,7 @@ local function args(from_resume)
 end
 
 function M.arglist()
-    run(args)
+    run(arglist)
 end
 
 --------------------------------------------------------------------------------
@@ -2337,7 +2339,7 @@ local function zoxide(from_resume)
                 end
 
                 if obj.code ~= 0 then
-                    system_on_error(obj.stderr, obj.stdout)
+                    notify_system_error(obj.stderr, obj.stdout)
                     emit({})
                     return
                 end
@@ -2487,7 +2489,7 @@ local function qf_items_fzf(win_local, from_resume)
             '--preview-window',
             '+{3}-/2,down,45%',
             '--bind',
-            make_label_bind(tildefy_home('{2}') .. ':{3}:{4}: \\[{5}\\] {6}'),
+            make_label_bind(tildefy_home_expr('{2}') .. ':{3}:{4}: \\[{5}\\] {6}'),
             '--bind',
             'ctrl-/:change-preview-window(right,60%|hidden|)',
         }),
@@ -2525,22 +2527,22 @@ local function qf_items_fzf(win_local, from_resume)
     fzf(spec, qf_items_source)
 end
 
-local function quickfix_items(from_resume)
+local function quickfix_list_items(from_resume)
     qf_items_fzf(false, from_resume)
 end
 
-local function loclist_items(from_resume)
+local function location_list_items(from_resume)
     qf_items_fzf(true, from_resume)
 end
 
 -- Items in quickfix list
 function M.quickfix_list_items()
-    run(quickfix_items)
+    run(quickfix_list_items)
 end
 
 -- Items in location list
 function M.location_list_items()
-    run(loclist_items)
+    run(location_list_items)
 end
 
 --------------------------------------------------------------------------------
@@ -2560,8 +2562,8 @@ local function qf_history_fzf(win_local, from_resume)
 
     local spec = {
         ['sink*'] = function(lines)
-            local count = string.match(lines[1], '^(%d+)\t')
-            vim.cmd('silent! ' .. count .. hist_cmd)
+            local list_nr = string.match(lines[1], '^(%d+)\t')
+            vim.cmd('silent! ' .. list_nr .. hist_cmd)
             vim.cmd(open_cmd)
         end,
         placeholder = '',
@@ -2591,7 +2593,7 @@ local function qf_history_fzf(win_local, from_resume)
     ---@param session_id integer
     ---@param callback fun(entries: string[])
     local function qf_history_build_entries(session_id, callback)
-        local cur_nr = win_local and vim.fn.getloclist(0, { nr = 0 }).nr or vim.fn.getqflist({ nr = 0 }).nr
+        local current_list_nr = win_local and vim.fn.getloclist(0, { nr = 0 }).nr or vim.fn.getqflist({ nr = 0 }).nr
         local entries = {}
         local preview_files = {}
 
@@ -2612,28 +2614,30 @@ local function qf_history_fzf(win_local, from_resume)
             end
             qf_history_tempfile_paths[preview_filepath] = true
 
-            -- Entry: <quickfix_id>\t<preview_filepath>\t<[quickfix_id]> <size> items    <title>
+            -- Entry: <list_nr>\t<preview_filepath>\t<[list_nr]> <size> items    <title>
             -- {3..} will be presented.
-            -- {1} <quickfix_id> is used to switch to the specific quickfix list;
-            -- {2} <preview_filepath> is the path of the temporary file used by cat in fzf preview.
+            -- {1} <list_nr> is used to switch to the selected quickfix/location list.
+            -- {2} <preview_filepath> is used by cat in the fzf preview.
             local entry = i .. '\t' .. preview_filepath .. '\t[' .. i .. '] ' .. list.size .. ' items    ' .. list.title
-            if list.nr == cur_nr then
+            if list.nr == current_list_nr then
                 entry = entry .. ' ' .. icons.caret.left
             end
             table.insert(entries, entry)
 
             -- Write errors in the list into the temporary file for previewing
-            local errors = {}
+            local preview_lines = {}
+
             for _, item in ipairs(list.items) do
                 if item == nil then
                     break
                 end
                 local str = build_qf_fzf_line(item, files_by_bufnr)
-                table.insert(errors, str)
+                preview_lines[#preview_lines + 1] = str
             end
+
             table.insert(preview_files, {
                 filepath = preview_filepath,
-                contents = table.concat(errors, '\n'),
+                contents = table.concat(preview_lines, '\n'),
             })
         end
 
@@ -2669,22 +2673,22 @@ local function qf_history_fzf(win_local, from_resume)
     fzf(spec, qf_history_source)
 end
 
-local function quickfix_history(from_resume)
+local function quickfix_list_history(from_resume)
     qf_history_fzf(false, from_resume)
 end
 
-local function loclist_history(from_resume)
+local function location_list_history(from_resume)
     qf_history_fzf(true, from_resume)
 end
 
 -- List all the quickfix lists and switch to the selected one
 function M.quickfix_list_history()
-    run(quickfix_history)
+    run(quickfix_list_history)
 end
 
 -- List all the location lists for the current window and switch to the selected one
 function M.location_list_history()
-    run(loclist_history)
+    run(location_list_history)
 end
 
 --------------------------------------------------------------------------------
@@ -2864,21 +2868,21 @@ local function launch_live_grep(rg, path, prompt, from_resume, extra_opts)
 
     -- Swap the active query with the inactive query stored in the swap file.
     -- The old active query and its mode become the new inactive state.
-    local function swap_query(old_mode)
+    local function make_swap_query_action(old_mode)
         return 'transform-query(IFS= read -r query < ' .. escaped_swapfile
             .. '; printf "%s\\n%s\\n" "$FZF_QUERY" ' .. old_mode .. ' > ' .. escaped_swapfile
             .. '; printf "%s\\n" "$query")'
     end
 
-    local to_fzf = 'unbind(change)+change-prompt(' .. prompt .. ' [FZF]> )+enable-search+'
-        .. swap_query('RG')
+    local to_fzf_actions = 'unbind(change)+change-prompt(' .. prompt .. ' [FZF]> )+enable-search+'
+        .. make_swap_query_action('RG')
 
-    local to_rg = 'change-prompt(' .. prompt .. ' [RG]> )+disable-search+'
-        .. swap_query('FZF')
+    local to_rg_actions = 'change-prompt(' .. prompt .. ' [RG]> )+disable-search+'
+        .. make_swap_query_action('FZF')
         .. '+reload(' .. rg .. ' \\{q} ' .. escaped_path .. ' || true)+rebind(change)'
 
     local toggle_bind = 'alt-m:transform:if [[ $FZF_PROMPT == *" [FZF]> " ]]; then printf "%s\\n" '
-        .. shellescape(to_rg) .. '; else printf "%s\\n" ' .. shellescape(to_fzf) .. '; fi'
+        .. shellescape(to_rg_actions) .. '; else printf "%s\\n" ' .. shellescape(to_fzf_actions) .. '; fi'
 
     local opts = get_fzf_opts(false, {
         '--prompt',
@@ -2892,7 +2896,7 @@ local function launch_live_grep(rg, path, prompt, from_resume, extra_opts)
         '--bind',
         toggle_bind,
         '--bind',
-        make_label_bind(tildefy_home('{1}') .. ':{2}:{3}'),
+        make_label_bind(tildefy_home_expr('{1}') .. ':{2}:{3}'),
         '--delimiter',
         grep_delimiter,
         '--with-nth',
@@ -2964,7 +2968,7 @@ function M.live_grep_nvim_config()
 end
 
 -- Live grep for current buffer
-local function live_grep_cur_buffer(from_resume)
+local function live_grep_current_buffer(from_resume)
     local rg_cmd = rg_prefix .. ' --'
     local filename = vim.api.nvim_buf_get_name(0)
 
@@ -2982,14 +2986,14 @@ local function live_grep_cur_buffer(from_resume)
 end
 
 function M.live_grep_current_buffer()
-    run(live_grep_cur_buffer)
+    run(live_grep_current_buffer)
 end
 
 -- Search the working directory for the current word or visual selection
 
 local cached_grep_word_rg_query = '' -- cache rg query for fzf resume
 
-local function get_current_word(from_resume)
+local function grep_current_word(from_resume)
     local mode = vim.fn.mode()
     local rg_query
 
@@ -3050,7 +3054,7 @@ local function get_current_word(from_resume)
 end
 
 function M.grep_current_word()
-    run(get_current_word)
+    run(grep_current_word)
 end
 
 --------------------------------------------------------------------------------
@@ -3075,7 +3079,7 @@ end
 -- Convert symbols to fzf entries and quickfix items
 -- Reference: the source code of vim.lsp.util.symbols_to_items
 -- (https://github.com/neovim/neovim/blob/master/runtime/lua/vim/lsp/util.lua)
-local function symbol_conversion(symbols, ctx, guide_prev, all_entries, all_items)
+local function symbols_to_entries_and_items(symbols, ctx, guide_prev, all_entries, all_items)
     if not symbols or symbols == vim.NIL then
         return
     end
@@ -3129,15 +3133,15 @@ local function symbol_conversion(symbols, ctx, guide_prev, all_entries, all_item
     end
 
     -- Collect the required line numbers for each buffer
-    local rows_by_buf = {}
+    local rows_by_bufnr = {}
 
     local function collect_rows(_symbols)
         for _, symbol in ipairs(_symbols) do
             local position_bufnr, range = resolve_symbol_position(symbol)
 
             if range then
-                local rows = rows_by_buf[position_bufnr] or {}
-                rows_by_buf[position_bufnr] = rows
+                local rows = rows_by_bufnr[position_bufnr] or {}
+                rows_by_bufnr[position_bufnr] = rows
 
                 if range.start.character > 0 then
                     rows[range.start.line] = true
@@ -3157,16 +3161,16 @@ local function symbol_conversion(symbols, ctx, guide_prev, all_entries, all_item
     collect_rows(symbols)
 
     -- Read the required lines from each buffer only once
-    local lines_by_buf = {}
+    local lines_by_bufnr = {}
 
-    for position_bufnr, rows in pairs(rows_by_buf) do
+    for position_bufnr, rows in pairs(rows_by_bufnr) do
         if next(rows) then
-            lines_by_buf[position_bufnr] = api.get_lines(position_bufnr, vim.tbl_keys(rows))
+            lines_by_bufnr[position_bufnr] = api.get_lines(position_bufnr, vim.tbl_keys(rows))
         end
     end
 
     -- For document symbols, this function will be called recursively if the symbol has children
-    local function _symbol_conversion(_symbols, _guide_prev)
+    local function append_entries_and_items(_symbols, _guide_prev)
         for i, symbol in ipairs(_symbols) do
 
             local position_bufnr, range = resolve_symbol_position(symbol)
@@ -3187,14 +3191,14 @@ local function symbol_conversion(symbols, ctx, guide_prev, all_entries, all_item
 
                 local col = range['start'].character
                 if col > 0 then
-                    local line = lines_by_buf[position_bufnr][row]
+                    local line = lines_by_bufnr[position_bufnr][row]
                     col = vim.str_byteindex(line, offset_encoding, col, false)
                 end
                 col = col + 1
 
                 local end_col = range['end'].character
                 if end_col > 0 then
-                    local end_line = lines_by_buf[position_bufnr][end_row]
+                    local end_line = lines_by_bufnr[position_bufnr][end_row]
                     end_col = vim.str_byteindex(end_line, offset_encoding, end_col, false)
                 end
                 end_col = end_col + 1
@@ -3247,12 +3251,12 @@ local function symbol_conversion(symbols, ctx, guide_prev, all_entries, all_item
             -- Recursive traverse child symbols if there are any (only available for document
             -- symbols)
             if symbol.children then
-                _symbol_conversion(symbol.children, _guide_prev .. (i == #_symbols and '  ' or guide_vert))
+                append_entries_and_items(symbol.children, _guide_prev .. (i == #_symbols and '  ' or guide_vert))
             end
         end
     end
 
-    _symbol_conversion(symbols, guide_prev)
+    append_entries_and_items(symbols, guide_prev)
 end
 
 ---Send request document symbols or workspace symbols and then execute fzf
@@ -3340,7 +3344,7 @@ local function lsp_symbols(method, params, title, symbol_query, from_resume)
             '--preview-window',
             fzf_preview_window,
             '--bind',
-            make_label_bind(tildefy_home('{3}:{4}:{5}')),
+            make_label_bind(tildefy_home_expr('{3}:{4}:{5}')),
             '--bind',
             'ctrl-/:change-preview-window(right,60%|hidden|)',
         }),
@@ -3381,7 +3385,7 @@ local function lsp_symbols(method, params, title, symbol_query, from_resume)
                     return
                 end
 
-                symbol_conversion(result, ctx, '', all_entries, all_items)
+                symbols_to_entries_and_items(result, ctx, '', all_entries, all_items)
                 finish()
             end, bufnr)
 
@@ -3542,7 +3546,7 @@ local function lsp_locations(method, title, from_resume)
             '--preview-window',
             '+{4}-/2,down,45%',
             '--bind',
-            make_label_bind(tildefy_home('{3}:{4}:{5}')),
+            make_label_bind(tildefy_home_expr('{3}:{4}:{5}')),
             '--bind',
             'ctrl-/:change-preview-window(right,60%|hidden|)',
         }),
@@ -3704,7 +3708,7 @@ local function diagnostics(from_resume, opts)
             '--preview-window',
             '+{3}-/2',
             '--bind',
-            make_label_bind(tildefy_home('{2}:{3}:{4}')),
+            make_label_bind(tildefy_home_expr('{2}:{3}:{4}')),
         }),
     }
 
@@ -3824,7 +3828,7 @@ local function get_git_root(dir)
     local obj = vim.system(cmd):wait()
 
     if obj.code ~= 0 then
-        system_on_error(obj.stderr, obj.stdout)
+        notify_system_error(obj.stderr, obj.stdout)
         return nil
     end
 
@@ -4047,7 +4051,7 @@ end
 ---Build the command for fzf preview
 ---@param root_dir string Git root directory
 ---@param range table? { start_line, end_line } as the range of VISUAL selection
-local function get_preview_cmd_git_commits(root_dir, range)
+local function git_commits_preview_cmd(root_dir, range)
     local bufname = vim.api.nvim_buf_get_name(0)
     local escaped_bufname = shellescape(bufname)
     local escaped_root_dir = shellescape(root_dir)
@@ -4093,7 +4097,7 @@ local function checkout_detached(root_dir, ref, label)
         }, { text = true }, function(obj)
             vim.schedule(function()
                 if obj.code ~= 0 then
-                    system_on_error(obj.stderr, obj.stdout)
+                    notify_system_error(obj.stderr, obj.stdout)
                     return
                 end
 
@@ -4119,9 +4123,9 @@ local function checkout_commit(hash)
         return
     end
 
-    local cur_commit_hash = vim.trim(hash_obj.stdout)
+    local current_commit_hash = vim.trim(hash_obj.stdout)
 
-    if hash == cur_commit_hash then
+    if hash == current_commit_hash then
         return
     end
 
@@ -4326,7 +4330,7 @@ local function git_commits(from_resume, branch, state, on_back)
             '--preview-window',
             'down,60%',
             '--preview',
-            get_preview_cmd_git_commits(root_dir),
+            git_commits_preview_cmd(root_dir),
             '--bind',
             make_label_bind('Preview'),
             '--bind',
@@ -4349,7 +4353,7 @@ end
 -- Git commit (buffer)
 --------------------------------------------------------------------------------
 
-local function git_buf_commits(from_resume)
+local function git_buffer_commits(from_resume)
     local root_dir = get_git_root()
     if root_dir == nil then
         return
@@ -4387,10 +4391,10 @@ local function git_buf_commits(from_resume)
         end
         local range = string.format('-L %d,%d:%s --no-patch', start_line, end_line, escaped_bufname)
         git_cmd = git_cmd .. ' ' .. range
-        preview_cmd = get_preview_cmd_git_commits(root_dir, { start_line, end_line })
+        preview_cmd = git_commits_preview_cmd(root_dir, { start_line, end_line })
     else
         git_cmd = git_cmd .. ' --follow ' .. escaped_bufname
-        preview_cmd = get_preview_cmd_git_commits(root_dir)
+        preview_cmd = git_commits_preview_cmd(root_dir)
     end
 
     local spec = {
@@ -4431,7 +4435,7 @@ local function git_buf_commits(from_resume)
 end
 
 function M.git_buffer_commits()
-    run(git_buf_commits)
+    run(git_buffer_commits)
 end
 
 --------------------------------------------------------------------------------
@@ -4628,7 +4632,7 @@ end
 
 ---@param session_id? integer
 function M.git_stash_source(session_id)
-    session_id = session_id or fzf_ctx.cur_session_id
+    session_id = session_id or fzf_ctx.latest_session_id
 
     local root_dir = fzf_ctx.origin_git_root or get_git_root()
     if root_dir == nil then
@@ -4678,7 +4682,7 @@ function actions.drop_stashes(selection_file)
 
     local stashes = {}
 
-    local lines = read_file(selection_file)
+    local lines = read_selection_file(selection_file)
 
     for _, line in ipairs(lines) do
         local stash = line:match('^(%S+):')
@@ -4696,7 +4700,7 @@ function actions.drop_stashes(selection_file)
     for _, stash in ipairs(stashes) do
         local obj = vim.system({ 'git', '-C', root_dir, 'stash', 'drop', stash }):wait()
         if obj.code ~= 0 then
-            system_on_error(obj.stderr, obj.stdout)
+            notify_system_error(obj.stderr, obj.stdout)
         end
     end
 end
@@ -4782,11 +4786,11 @@ local function git_stash(from_resume)
             'ctrl-/:change-preview-window(right,60%|hidden|)',
             '--bind',
             "alt-bs:execute-silent(" ..
-                remote_call('actions.drop_stashes', "'{+f}'") .. " \
+                remote_call_cmd('actions.drop_stashes', "'{+f}'") .. " \
             )+reload( \
                 cat " .. fifo_path .. " \
             )+execute-silent(" ..
-                remote_call('git_stash_source') .. " \
+                remote_call_cmd('git_stash_source') .. " \
             )",
         }),
     }
@@ -5159,7 +5163,7 @@ local function git_each_ref(from_resume, state)
             esac',
             '--bind',
             "alt-e:execute-silent(" ..
-                remote_call('actions.show_ref', '{2}') .. " \
+                remote_call_cmd('actions.show_ref', '{2}') .. " \
             )",
             '--bind',
             "alt-o:execute-silent( \
@@ -5277,7 +5281,7 @@ local function git_diff(from_resume, range, on_back)
                 end
 
                 if obj.code ~= 0 then
-                    system_on_error(obj.stderr, obj.stdout)
+                    notify_system_error(obj.stderr, obj.stdout)
                     emit({})
                     return
                 end
@@ -5324,7 +5328,7 @@ end
 -- In each line of a tag file, the tagname may contain whitespaces and \t is the delimiter to
 -- separate fields. So we need a special string (different from whitespace and \t) as fzf's
 -- delimiter.
-local special_delimiter = '@@@@'
+local tag_delimiter = '@@@@'
 
 local function tags(from_resume)
     local tagfiles = vim.fn.tagfiles()
@@ -5344,7 +5348,7 @@ local function tags(from_resume)
 
             local ok, err = xpcall(function()
                 for i = 2, #lines do
-                    local filename, excmd = lines[i]:match('^(.+)' .. special_delimiter .. '(.*)' .. special_delimiter .. '.*' .. special_delimiter)
+                    local filename, excmd = lines[i]:match('^(.+)' .. tag_delimiter .. '(.*)' .. tag_delimiter .. '.*' .. tag_delimiter)
                     if filename ~= vim.fn.expand('%:p') then
                         vim.cmd(action .. ' ' .. vim.fn.fnameescape(filename))
                     elseif key == 'ctrl-x' or key == 'ctrl-v' or key == 'ctrl-t' then
@@ -5380,7 +5384,7 @@ local function tags(from_resume)
         end,
         options = get_fzf_opts(from_resume, {
             '--delimiter',
-            special_delimiter,
+            tag_delimiter,
             '--with-nth',
             '4..',
             '--prompt',
@@ -5399,7 +5403,7 @@ local function tags(from_resume)
             end_line="$(( start_line + FZF_PREVIEW_LINES - 1 ))";'
             .. bat_prefix .. ' --line-range="$start_line:$end_line" --highlight-line="$center" -- {1}',
             '--bind',
-            make_label_bind('{3} \\| ' .. tildefy_home('{1}')), -- show "tagname | filename" on the preview label
+            make_label_bind('{3} \\| ' .. tildefy_home_expr('{1}')), -- show "tagname | filename" on the preview label
         }),
     }
 
@@ -5437,7 +5441,7 @@ local function tags(from_resume)
                         excmd == '' and -1 or excmd,
                         tagname,
                         fzf_line,
-                    }, special_delimiter)
+                    }, tag_delimiter)
                 end
             end
         end
@@ -5487,7 +5491,7 @@ local function buffer_tags(from_resume)
             local key = lines[1]
             local items = {}
             for i = 2, #lines do
-                local lnum = lines[i]:match('^.*' .. special_delimiter .. '(%d+)' .. special_delimiter)
+                local lnum = lines[i]:match('^.*' .. tag_delimiter .. '(%d+)' .. tag_delimiter)
                 lnum = tonumber(lnum)
                 if key == 'ctrl-q' or key == 'ctrl-l' then
                     -- CTRL-Q, CTRL-L: send to quickfix or location list
@@ -5520,7 +5524,7 @@ local function buffer_tags(from_resume)
         end,
         options = get_fzf_opts(from_resume, {
             '--delimiter',
-            special_delimiter,
+            tag_delimiter,
             '--with-nth',
             '3..',
             '--prompt',
@@ -5537,7 +5541,7 @@ local function buffer_tags(from_resume)
             '--preview-window',
             '+{2}-/2',
             '--bind',
-            make_label_bind(tildefy_home(escaped_filename .. ':{2} \\({1}\\)')),
+            make_label_bind(tildefy_home_expr(escaped_filename .. ':{2} \\({1}\\)')),
         }),
     }
 
@@ -5572,7 +5576,7 @@ local function buffer_tags(from_resume)
                         tagname,
                         lnum,
                         fzf_line
-                    }, special_delimiter)
+                    }, tag_delimiter)
                 end
 
                 emit(entries)
@@ -5593,7 +5597,7 @@ end
 
 -- Complete path (include files and dirs)
 local function complete_path(from_resume)
-    local prompt = shortpath(vim.uv.cwd())
+    local prompt = format_dir_prompt(vim.uv.cwd())
 
     local winid = vim.api.nvim_get_current_win()
     local bufnr = vim.api.nvim_win_get_buf(winid)

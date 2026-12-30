@@ -71,6 +71,9 @@ I implemented a set of fuzzy finders built around `fzf`, instead of relying on f
 
 This approach keeps the implementation lightweight, predictable, and fully under my control, while remaining responsive even in constrained environments.
 
+It covers virtually all commonly used finders, with seamless switching between ripgrep and fuzzy
+filtering in live grep, and bidirectional navigation between related Git finders.
+
 ![fuzzy-finders](https://github.com/user-attachments/assets/0459ae54-b0bd-4187-8760-d19f5fc1731c)
 
 ### Outline ([config](./lua/rockyz/outline.lua))

@@ -16,7 +16,6 @@ local flush_delay_ms = 50
 local pending_buffers = {}
 local tmp_dir = vim.uv.os_tmpdir()
 local last_stored_bufnr
-local pending_buffer_count = 0
 
 local ignored_filetypes = {
     gitcommit = true,
@@ -57,16 +56,17 @@ local function build_mru_list(db_file)
     return mru_files
 end
 
-local function update_mru_file(write_file)
+-- Write the MRU database synchronously to prevent subsequent updates from reading a truncated file
+-- while an asynchronous write is still pending
+local function update_mru_file()
     local mru_files = build_mru_list(mru_db)
-    pending_buffer_count = 0
-    write_file(mru_db, table.concat(mru_files, '\n'))
+    io_utils.write_file(mru_db, table.concat(mru_files, '\n'))
     return mru_files
 end
 
 -- Update the MRU database and return the MRU list
 function M.list()
-    return update_mru_file(io_utils.write_file_async)
+    return update_mru_file()
 end
 
 local debounced_flush
@@ -74,16 +74,23 @@ local debounced_flush
 function M.flush(force)
     last_stored_bufnr = nil
 
+    if #pending_buffers == 0 then
+        return
+    end
+
     if force then
-        update_mru_file(io_utils.write_file)
+        update_mru_file()
         return
     end
 
     if not debounced_flush then
         debounced_flush = debounce(function()
-            update_mru_file(io_utils.write_file_async)
+            if #pending_buffers > 0 then
+                update_mru_file()
+            end
         end, flush_delay_ms, false, true)
     end
+
     debounced_flush()
 end
 
@@ -117,8 +124,7 @@ function M.store_buf(bufnr)
             if vim.api.nvim_win_is_valid(winid) and not vim.wo[winid].diff then
                 table.insert(pending_buffers, bufnr)
                 last_stored_bufnr = bufnr
-                pending_buffer_count = pending_buffer_count + 1
-                if pending_buffer_count >= flush_threshold then
+                if #pending_buffers >= flush_threshold then
                     M.list()
                 end
             end

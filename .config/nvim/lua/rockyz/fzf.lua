@@ -5347,14 +5347,14 @@ local function tags(from_resume)
                         vim.cmd(action)
                     end
                     if key == 'ctrl-q' or key == 'ctrl-l' then
-                        vim.cmd('silent keepjumps keepalt execute "' .. excmd .. '"')
+                        vim.cmd('silent keepjumps keepalt ' .. excmd)
                         table.insert(items, {
                             filename = vim.fn.expand('%'),
                             lnum = vim.fn.line('.'),
                             text = vim.fn.getline('.'),
                         })
                     else
-                        vim.cmd('silent execute "' .. excmd .. '"')
+                        vim.cmd('silent ' .. excmd)
                     end
                 end
             end, debug.traceback)

@@ -1387,13 +1387,13 @@ end
 ---@return string[]
 local function history_build_entries(history_type)
     local entries = {}
-    local history_lines = vim.split(vim.fn.execute('history ' .. history_type), '\n')
 
-    for i = #history_lines, 3, -1 do
-        local entry = history_lines[i]:match('%d+ +(.+)$')
-        if entry then
-            entries[#entries + 1] = entry
+    for i = -1, -vim.o.history, -1 do
+        local entry = vim.fn.histget(history_type, i)
+        if entry == '' then
+            break
         end
+        entries[#entries + 1] = entry
     end
 
     return entries
@@ -1555,11 +1555,12 @@ local function marks_build_entries()
 
     local all_marks = vim.api.nvim_win_call(winid, function()
         return vim.api.nvim_buf_call(bufnr, function()
-            return vim.fn.execute('marks')
+            return vim.list_extend(
+                vim.fn.getmarklist(bufnr),
+                vim.fn.getmarklist()
+            )
         end)
     end)
-
-    all_marks = vim.split(all_marks, '\n')
 
     -- First entry as the header
     local header = string.format('%s\t%s\t%s\t%s  %s  %s  %s', 'mark', 'filepath', 'lnum', 'mark', 'lnum', 'col', 'file/text')
@@ -1570,20 +1571,32 @@ local function marks_build_entries()
     local col_width = #ansi_string('', 'FzfCol') + 3
     local entry_fmt = '%s\t%s\t%s\t%-' .. mark_width .. 's  %' .. lnum_width .. 's  %' .. col_width .. 's  %s'
 
-    for i = 3, #all_marks do
-        local mark, lnum, col, text = all_marks[i]:match('(.)%s+(%d+)%s+(%d+)%s+(.*)')
-        col = tostring(tonumber(col) + 1)
+    local bufname = vim.api.nvim_buf_get_name(bufnr)
 
-        -- Get the file path of the mark. It won't be presented in fzf, but is used for preview.
-        local filepath = text
-        -- nvim_buf_get_mark cannot get `'` mark correctly without curwin
-        -- https://github.com/neovim/neovim/issues/29807
-        local pos = vim.api.nvim_win_call(winid, function()
-            return vim.api.nvim_buf_get_mark(bufnr, mark)
-        end)
-        if pos and pos[1] > 0 then
-            filepath = vim.api.nvim_buf_get_name(bufnr)
+    for _, m in ipairs(all_marks) do
+        local mark = m.mark:sub(2)
+        local lnum = tostring(m.pos[2])
+        local col = tostring(m.pos[3])
+
+        local filepath
+        local text
+
+        if m.pos[1] == bufnr then
+            filepath = bufname
+            text = vim.api.nvim_buf_get_lines(
+                bufnr, m.pos[2] - 1, m.pos[2], false
+            )[1] or ''
+        else
+            filepath = m.file or ''
+
+            if filepath ~= '' then
+                -- Use an absolute path for the external preview command
+                filepath = vim.fn.fnamemodify(filepath, ':p')
+            end
+
+            text = vim.fn.fnamemodify(filepath, ':~:.')
         end
+
         if filepath == '' then
             filepath = '[No File]'
         end
@@ -1599,7 +1612,7 @@ local function marks_build_entries()
             ansi_string(col, 'FzfCol'),
             text
         )
-        table.insert(entries, entry)
+        entries[#entries + 1] = entry
     end
 
     return entries
@@ -2309,27 +2322,35 @@ local function zoxide(from_resume)
         }),
     }
 
-    local function zoxide_build_entries()
-        local entries = {}
+    local function zoxide_source(session_id)
+        vim.system({
+            'zoxide', 'query', '--list', '--score',
+        }, { text = true }, function(obj)
+            vim.schedule(function()
+                if not is_active_session(session_id) then
+                    return
+                end
 
-        local obj = vim.system({ 'zoxide', 'query', '--list', '--score' }, { text = true }):wait()
-        if obj.code ~= 0 then
-            system_on_error(obj.stderr, obj.stdout)
-            return entries
-        end
-        for line in obj.stdout:gmatch('[^\n]+') do
-            local score, dir = line:match('(%d+%.%d+)%s+(.-)$')
-            -- Entry: <score>\t<directory>
-            local entry = string.format('%8s\t%s', score, dir)
-            table.insert(entries, entry)
-        end
+                if obj.code ~= 0 then
+                    system_on_error(obj.stderr, obj.stdout)
+                    emit({})
+                    return
+                end
 
-        return entries
-    end
+                local entries = {}
 
-    local function zoxide_source()
-        local entries = zoxide_build_entries()
-        emit(entries)
+                for line in (obj.stdout or ''):gmatch('[^\n]+') do
+                    local score, dir = line:match('(%d+%.%d+)%s+(.-)$')
+
+                    if score and dir then
+                        -- Entry: <score>\t<directory>
+                        entries[#entries + 1] = string.format('%8s\t%s', score, dir)
+                    end
+                end
+
+                emit(entries)
+            end)
+        end)
     end
 
     fzf(spec, zoxide_source)

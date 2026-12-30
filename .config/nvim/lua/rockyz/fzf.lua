@@ -4078,36 +4078,55 @@ local function get_preview_cmd_git_commits(root_dir, range)
     return preview_cmd .. ' | ' .. diff_pager
 end
 
+---@param root_dir string
+---@param ref string Git revision to check out
+---@param label string Human-readable description of revision
+local function checkout_detached(root_dir, ref, label)
+    vim.ui.input({
+        prompt = 'Checkout ' .. label .. '? (y/N)',
+    }, function(input)
+        if not input or input:lower() ~= 'y' then
+            return
+        end
+
+        vim.system({
+            'git', '-C', root_dir, 'switch', '--detach', '--', ref,
+        }, { text = true }, function(obj)
+            vim.schedule(function()
+                if obj.code ~= 0 then
+                    system_on_error(obj.stderr, obj.stdout)
+                    return
+                end
+
+                vim.cmd('checktime')
+                notify.info('Successfully checked out ' .. label)
+            end)
+        end)
+    end)
+end
+
 ---@param hash string
 local function checkout_commit(hash)
     local root_dir = fzf_ctx.origin_git_root or get_git_root()
+
     if root_dir == nil then
         return
     end
 
     local hash_obj = vim.system({ 'git', '-C', root_dir, 'rev-parse', '--short', 'HEAD' }):wait()
+
     if hash_obj.code ~= 0 then
         notify.error({ hash_obj.stderr, hash_obj.stdout })
         return
     end
+
     local cur_commit_hash = vim.trim(hash_obj.stdout)
+
     if hash == cur_commit_hash then
         return
     end
-    vim.ui.input({
-        prompt = 'Checkout commit ' .. hash .. '? (y/N)',
-    }, function(input)
-        if input and input:lower() == 'y' then
-            local obj = vim.system({ 'git', '-C', root_dir, 'checkout', hash }):wait()
-            if obj.code ~= 0 then
-                notify.error({ obj.stderr, obj.stdout })
-            else
-                notify.info(obj.stdout)
-                vim.cmd('checktime')
-                notify.info('Successfully checkout commit ' .. hash)
-            end
-        end
-    end)
+
+    checkout_detached(root_dir, hash, 'commit ' .. hash)
 end
 
 ---@param lines string[]
@@ -4888,22 +4907,7 @@ local function git_tags(from_resume)
         ['sink*'] = function(lines)
             -- ENTER to checkout the tag
             local tag = lines[1]
-            vim.ui.input({
-                prompt = 'Checkout tag ' .. tag .. '? (y/N)',
-            }, function(input)
-                if input and input:lower() == 'y' then
-                    local obj = vim.system({
-                        'git', '-C', root_dir, 'switch', '--detach', 'refs/tags/' .. tag,
-                    }):wait()
-                    if obj.code ~= 0 then
-                        notify.error({ obj.stderr, obj.stdout })
-                        return
-                    end
-                    notify.info(obj.stdout)
-                    vim.cmd('checktime')
-                    notify.info('Successfully checkout tag ' .. tag)
-                end
-            end)
+            checkout_detached(root_dir, 'refs/tags/' .. tag, 'tag ' .. tag)
         end,
         options = get_fzf_opts(from_resume, {
             '--no-multi',

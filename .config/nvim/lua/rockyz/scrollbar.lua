@@ -100,7 +100,7 @@ local config = {
 ---@field last_viewport_height? integer Cached viewport height
 ---@field last_scrollbar_column? integer Cached scrollbar column
 ---@field is_enabled? boolean Whether the scrollbar is enabled for this window
----@field cleanup_autocmd_id? integer WinClosed autocmd ID
+---@field search_key? string Key of the last rendered search state
 
 local thumb_ns = vim.api.nvim_create_namespace('rockyz.scrollbar.thumb')
 local diagnostic_ns = vim.api.nvim_create_namespace('rockyz.scrollbar.diagnostic')
@@ -227,17 +227,6 @@ local function ensure_scrollbar(winid)
 
     if not state.bufnr or not vim.api.nvim_buf_is_valid(state.bufnr) then
         state.bufnr = create_scrollbar_buffer(viewport_height)
-        if not state.cleanup_autocmd_id then
-            state.cleanup_autocmd_id = vim.api.nvim_create_autocmd({ 'WinClosed' }, {
-                pattern = '' .. winid,
-                once = true,
-                callback = function()
-                    if vim.api.nvim_buf_is_valid(state.bufnr) then
-                        vim.api.nvim_buf_delete(state.bufnr, { force = true })
-                    end
-                end,
-            })
-        end
     end
 
     local width = vim.api.nvim_win_get_width(winid)
@@ -384,36 +373,42 @@ function M.render_git(winid)
     ---@type table<integer, string> Maps each scrollbar line to its highest-priority Git change type
     local change_type_by_line = {}
 
-    ---@param line_number integer 1-indexed buffer line number
-    ---@param change_type 'add'|'change'|'delete'
-    local function record_git_mark(line_number, change_type)
-        local viewport_height = get_viewport_height(winid)
-        local buffer_line_count = vim.api.nvim_buf_line_count(target_bufnr)
+    local viewport_height = get_viewport_height(winid)
+    local buffer_line_count = vim.api.nvim_buf_line_count(target_bufnr)
 
-        local scrollbar_line_number -- 1-indexed
-        if viewport_height >= buffer_line_count then
-            scrollbar_line_number = line_number
-        else
-            scrollbar_line_number = math.ceil(line_number * viewport_height / buffer_line_count)
+    ---@param start_line integer 1-indexed buffer line number
+    ---@param end_line integer 1-indexed buffer line number
+    ---@param change_type 'add'|'change'|'delete'
+    local function record_git_mark(start_line, end_line, change_type)
+        local first, last = start_line, end_line
+
+        if viewport_height < buffer_line_count then
+            first = math.ceil(start_line * viewport_height / buffer_line_count)
+            last = math.ceil(end_line * viewport_height / buffer_line_count)
         end
 
-        if
-            not change_type_by_line[scrollbar_line_number]
-            or git_diff_priority[change_type_by_line[scrollbar_line_number]] < git_diff_priority[change_type]
-        then
-            change_type_by_line[scrollbar_line_number] = change_type
+        for line = first, last do
+            if
+                not change_type_by_line[line]
+                or git_diff_priority[change_type_by_line[line]] < git_diff_priority[change_type]
+            then
+                change_type_by_line[line] = change_type
+            end
         end
     end
 
     for _, hunk in ipairs(git_hunks or {}) do
         if hunk.type == 'add' or hunk.type == 'change' then
-            for line_offset = 0, hunk.added.count - 1 do
-                local line_number = hunk.added.start + line_offset
-                record_git_mark(line_number, hunk.type)
+            if hunk.added.count > 0 then
+                record_git_mark(
+                    hunk.added.start,
+                    hunk.added.start + hunk.added.count - 1,
+                    hunk.type
+                )
             end
         elseif hunk.type == 'delete' then
             local line_number = math.max(hunk.removed.start - 1, 1)
-            record_git_mark(line_number, hunk.type)
+            record_git_mark(line_number, line_number, hunk.type)
         end
     end
 
@@ -443,6 +438,34 @@ function M.render_git(winid)
     end
 end
 
+---Identify the search state whose markers are rendered in a window
+---@param winid integer
+---@param pattern string
+---@return string
+local function get_search_key(winid, pattern)
+    local bufnr = vim.api.nvim_win_get_buf(winid)
+
+    return table.concat({
+        bufnr,
+        vim.api.nvim_buf_get_changedtick(bufnr),
+        tostring(vim.o.ignorecase),
+        tostring(vim.o.smartcase),
+        tostring(vim.o.magic),
+        vim.bo[bufnr].iskeyword,
+        pattern,
+    }, '\n')
+end
+
+local function clear_search_markers(winid)
+    clear_extmarks(winid, search_ns)
+
+    local state = vim.w[winid].scrollbar_state
+    if state then
+        state.search_key = nil
+        vim.w[winid].scrollbar_state = state
+    end
+end
+
 ---Render search-result markers for a window.
 ---@param winid? integer
 function M.render_search(winid)
@@ -451,23 +474,33 @@ function M.render_search(winid)
     local search_pattern = vim.fn.getreg('/')
 
     if search_pattern == '' or vim.v.hlsearch == 0 then
-        clear_extmarks(winid, search_ns)
+        clear_search_markers(winid)
         return
     end
 
     local viewport_height = get_viewport_height(winid)
     local buffer_line_count = vim.api.nvim_buf_line_count(target_bufnr)
 
-    ---@type table<integer, boolean> Matching 1-indexed buffer line numbers
-    local matching_line_numbers = {}
+    ---@type table<integer, boolean> Matching zero-indexed scrollbar rows
+    local matching_rows = {}
 
     vim.api.nvim_win_call(winid, function()
         local saved_cursor_position = vim.fn.getpos('.')
         vim.fn.cursor(1, 1)
-        while vim.fn.search(search_pattern, 'W') ~= 0 do
-            local line_number = vim.fn.line('.') -- 1-indexed
-            matching_line_numbers[line_number] = true
+
+        -- Include a match at the first character of the buffer
+        local line_number = vim.fn.search(search_pattern, 'cW')
+
+        while line_number ~= 0 do
+            local scrollbar_line_number = viewport_height >= buffer_line_count
+                and line_number
+                or math.ceil(line_number * viewport_height / buffer_line_count)
+
+            matching_rows[scrollbar_line_number - 1] = true
+
+            line_number = vim.fn.search(search_pattern, 'W')
         end
+
         vim.fn.setpos('.', saved_cursor_position)
     end)
 
@@ -476,17 +509,7 @@ function M.render_search(winid)
     local state = vim.w[winid].scrollbar_state
     local scrollbar_buffer_line_count = vim.api.nvim_buf_line_count(state.bufnr)
 
-    for line_number in pairs(matching_line_numbers) do
-        local scrollbar_line_number -- 1-indexed
-
-        if viewport_height >= buffer_line_count then
-            scrollbar_line_number = line_number
-        else
-            scrollbar_line_number = math.ceil(line_number * viewport_height / buffer_line_count)
-        end
-
-        local row = scrollbar_line_number - 1
-
+    for row in pairs(matching_rows) do
         if row >= 0 and row < scrollbar_buffer_line_count then
             vim.api.nvim_buf_set_extmark(state.bufnr, search_ns, row, 1, {
                 virt_text = { { config.search.symbol, config.search.hl } },
@@ -496,14 +519,18 @@ function M.render_search(winid)
             })
         end
     end
+
+    state.search_key = get_search_key(winid, search_pattern)
+    vim.w[winid].scrollbar_state = state
 end
 
 ---Clear search markers from all windows displaying the current buffer
 function M.clear_search()
     local current_bufnr = vim.api.nvim_get_current_buf()
     local winids = vim.fn.win_findbuf(current_bufnr)
+
     for _, winid in ipairs(winids) do
-        clear_extmarks(winid, search_ns)
+        clear_search_markers(winid)
     end
 end
 
@@ -633,6 +660,18 @@ end
 
 local scrollbar_augroup = vim.api.nvim_create_augroup('rockyz.scrollbar', { clear = true })
 
+vim.api.nvim_create_autocmd('WinClosed', {
+    group = scrollbar_augroup,
+    callback = function(event)
+        local winid = tonumber(event.match)
+        local state = vim.w[winid].scrollbar_state
+
+        if state and state.bufnr and vim.api.nvim_buf_is_valid(state.bufnr) then
+            vim.api.nvim_buf_delete(state.bufnr, { force = true })
+        end
+    end,
+})
+
 vim.api.nvim_create_autocmd({ 'WinResized', 'BufWinEnter', 'TabEnter' }, {
     group = scrollbar_augroup,
     callback = function()
@@ -752,11 +791,24 @@ vim.api.nvim_create_autocmd({ 'CmdlineLeave' }, {
     end,
 })
 
--- Handle n and N
+-- Handle search activation and changes caused by normal-mode search commands
 vim.api.nvim_create_autocmd({ 'CursorMoved' }, {
     group = scrollbar_augroup,
     callback = function()
-        if vim.v.hlsearch == 1 and vim.fn.getreg('/') ~= '' then
+        local pattern = vim.fn.getreg('/')
+
+        if vim.v.hlsearch == 0 or pattern == '' then
+            return
+        end
+
+        local winid = vim.api.nvim_get_current_win()
+        local state = vim.w[winid].scrollbar_state
+
+        if
+            not state
+            or state.search_key ~= get_search_key(winid, pattern)
+            or pattern:find([[\%]], 1, true)
+        then
             mark_search_dirty()
         end
     end,

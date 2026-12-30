@@ -478,15 +478,10 @@ local function get_fzf_opts(from_resume, extra, cache_query)
     return fzf_opts
 end
 
----@param label string|fun(): string
+---@param label string
 ---@return string
 local function make_label_bind(label)
-    local cmd = ''
-    if type(label) == 'string' then
-        cmd = string.format('echo [ %s ]', label)
-    elseif type(label) == 'function' then
-        cmd = label()
-    end
+    local cmd = string.format('echo [ %s ]', label)
     return string.format('load,focus:transform-%s-label(%s)', theme.label_pos, cmd)
 end
 
@@ -514,7 +509,6 @@ end
 ---
 ---opts = {
 ---    extra = { 'ctrl-m', 'ctrl-n' },
----    include_defaults = true,
 ---}
 ---
 ---expect_keys(opts) returns 'enter,ctrl-x,ctrl-v,ctrl-t,ctrl-m,ctrl-n'
@@ -1406,37 +1400,17 @@ local function history_build_entries(history_type)
     return entries
 end
 
--- Search history
-local function search_history(from_resume)
+---@param history_type string
+---@param prompt string
+---@param from_resume? boolean
+---@param sink fun(lines: string[])
+local function history_fzf(history_type, prompt, from_resume, sink)
     local spec = {
-        ['sink*'] = function(lines)
-            local key = lines[1]
-            -- ENTER to execute selected search
-            -- CTRL-E to edit selected search in cmdline
-            if key ~= 'enter' and key ~= 'ctrl-e' then
-                return
-            end
-
-            local query = lines[2]
-            if not query then
-                return
-            end
-
-            vim.cmd('stopinsert')
-            vim.api.nvim_feedkeys('/' .. query, 'n', true)
-
-            if key == 'enter' then
-                vim.api.nvim_feedkeys(
-                    vim.api.nvim_replace_termcodes('<CR>', true, false, true),
-                    'n',
-                    false
-                )
-            end
-        end,
+        ['sink*'] = sink,
         options = get_fzf_opts(from_resume, {
             '--no-multi',
             '--prompt',
-            'Search History> ',
+            prompt,
             '--bind',
             'ctrl-/:ignore',
             '--preview-window',
@@ -1448,12 +1422,37 @@ local function search_history(from_resume)
         }),
     }
 
-    local function search_history_source()
-        local entries = history_build_entries('search')
-        emit(entries)
-    end
+    fzf(spec, function()
+        emit(history_build_entries(history_type))
+    end)
+end
 
-    fzf(spec, search_history_source)
+-- Search history
+local function search_history(from_resume)
+    history_fzf('search', 'Search History> ', from_resume, function(lines)
+        local key = lines[1]
+        -- ENTER to execute selected search
+        -- CTRL-E to edit selected search in cmdline
+        if key ~= 'enter' and key ~= 'ctrl-e' then
+            return
+        end
+
+        local query = lines[2]
+        if not query then
+            return
+        end
+
+        vim.cmd('stopinsert')
+        vim.api.nvim_feedkeys('/' .. query, 'n', true)
+
+        if key == 'enter' then
+            vim.api.nvim_feedkeys(
+                vim.api.nvim_replace_termcodes('<CR>', true, false, true),
+                'n',
+                false
+            )
+        end
+    end)
 end
 
 function M.search_history()
@@ -1465,46 +1464,24 @@ end
 --------------------------------------------------------------------------------
 
 local function command_history(from_resume)
-    local spec = {
-        ['sink*'] = function(lines)
-            local key = lines[1]
+    history_fzf('cmd', 'Command History> ', from_resume, function(lines)
+        local key = lines[1]
 
-            local cmd = lines[2]
-            if not cmd then
-                return
-            end
+        local cmd = lines[2]
+        if not cmd then
+            return
+        end
 
-            if key == 'enter' then
-                -- ENTER to execute the command
-                vim.cmd(cmd)
-                vim.fn.histadd('cmd', cmd)
-            elseif key == 'ctrl-e' then
-                -- CTRL-E to edit the command in cmdline
-                vim.cmd('stopinsert')
-                vim.api.nvim_feedkeys(':' .. cmd, 'n', true)
-            end
-        end,
-        options = get_fzf_opts(from_resume, {
-            '--no-multi',
-            '--prompt',
-            'Command History> ',
-            '--bind',
-            'ctrl-/:ignore',
-            '--preview-window',
-            'hidden',
-            '--header',
-            ':: ENTER (run), CTRL-E (edit)',
-            '--expect',
-            'ctrl-e,enter',
-        }),
-    }
-
-    local function command_history_source()
-        local entries = history_build_entries('cmd')
-        emit(entries)
-    end
-
-    fzf(spec, command_history_source)
+        if key == 'enter' then
+            -- ENTER to execute the command
+            vim.cmd(cmd)
+            vim.fn.histadd('cmd', cmd)
+        elseif key == 'ctrl-e' then
+            -- CTRL-E to edit the command in cmdline
+            vim.cmd('stopinsert')
+            vim.api.nvim_feedkeys(':' .. cmd, 'n', true)
+        end
+    end)
 end
 
 function M.command_history()
@@ -2424,16 +2401,10 @@ local function qf_items_fzf(win_local, from_resume)
                     table.insert(new_qf_items, list.items[idx])
                 end
                 local new_what = { title = list.title, items = new_qf_items }
-                if key == 'ctrl-q' then
-                    setqflist(new_what)
-                elseif key == 'ctrl-l' then
-                    setqflist(new_what, true)
+                if key == 'ctrl-r' then
+                    setqflist(new_what, win_local, 'u')
                 else
-                    if win_local then
-                        setqflist(new_what, true, 'u')
-                    else
-                        setqflist(new_what, false, 'u')
-                    end
+                    setqflist(new_what, key == 'ctrl-l')
                 end
             elseif key == 'enter' and #lines == 2 then
                 -- ENTER with a single selection: display the error
@@ -2482,7 +2453,6 @@ local function qf_items_fzf(win_local, from_resume)
             '--expect',
             expect_keys({
                 extra = { 'ctrl-q', 'ctrl-l', 'ctrl-r' },
-                include_defaults = true
             }),
             '--preview',
             bat_prefix .. ' --highlight-line {3} -- {2}',
@@ -2624,15 +2594,11 @@ local function qf_history_fzf(win_local, from_resume)
             end
             table.insert(entries, entry)
 
-            -- Write errors in the list into the temporary file for previewing
+            -- Build the preview lines for the list items
             local preview_lines = {}
 
             for _, item in ipairs(list.items) do
-                if item == nil then
-                    break
-                end
-                local str = build_qf_fzf_line(item, files_by_bufnr)
-                preview_lines[#preview_lines + 1] = str
+                preview_lines[#preview_lines + 1] = build_qf_fzf_line(item, files_by_bufnr)
             end
 
             table.insert(preview_files, {
@@ -2748,11 +2714,7 @@ local function grep_send_to_qf(lines, is_loclist)
     local title = lines[2]
     local what = { nr = '$', title = title, items = qf_items }
 
-    if is_loclist then
-        setqflist(what, true)
-    else
-        setqflist(what, false)
-    end
+    setqflist(what, is_loclist)
 end
 
 ---sink* for live grep
@@ -3072,6 +3034,141 @@ end
 -- and wanting to send them to quickfix, their corresponding quickfix items can be retrieved using
 -- their indices.
 
+---@param from_resume boolean|nil
+---@param title string
+---@param preview_window string
+---@param symbol_query? string
+local function get_lsp_fzf_opts(from_resume, title, preview_window, symbol_query)
+    local header = ':: CTRL-Q (send to quickfix), CTRL-L (send to loclist)'
+
+    if symbol_query then
+        header = ':: Query: '
+            .. (symbol_query == '' and '[empty]' or ansi_string(symbol_query, 'FzfRgQuery'))
+            .. '\n' .. header
+    end
+
+    return get_fzf_opts(from_resume, {
+        '--delimiter',
+        '\t',
+        '--with-nth',
+        '6..',
+        '--prompt',
+        title .. '> ',
+        '--header',
+        header,
+        '--expect',
+        expect_keys({
+            extra = { 'ctrl-q', 'ctrl-l' },
+        }),
+        '--preview',
+        bat_prefix .. ' --highlight-line {4} -- {3}',
+        '--preview-window',
+        preview_window,
+        '--bind',
+        make_label_bind(tildefy_home_expr('{3}:{4}:{5}')),
+        '--bind',
+        'ctrl-/:change-preview-window(right,60%|hidden|)',
+    })
+end
+
+---@param all_items table[]
+---@param title string
+---@param is_document_symbol boolean
+---@return fun(lines: string[])
+local function make_lsp_sink(all_items, title, is_document_symbol)
+    return function(lines)
+        local key = lines[1]
+
+        if key == 'ctrl-q' or key == 'ctrl-l' then
+            -- CTRL-Q: send to quickfix; CTRL-L: send to location list
+            local qf_items = {}
+
+            for i = 2, #lines do
+                local idx = tonumber(lines[i]:match('^(%d+)\t'))
+                table.insert(qf_items, all_items[idx])
+            end
+
+            local what = { title = title, items = qf_items }
+            setqflist(what, key == 'ctrl-l')
+        else
+            -- ENTER/CTRL-X/CTRL-V/CTRL-T with multiple selections
+            local action = open_file_keymaps[key]
+
+            for i = 2, #lines do
+                if action ~= 'edit' then
+                    vim.cmd(action)
+                end
+
+                local idx = tonumber(lines[i]:match('^(%d+)\t'))
+                local item = all_items[idx]
+
+                if is_document_symbol then
+                    vim.cmd("normal! m'") -- save position to jumplist
+                    vim.api.nvim_win_set_cursor(0, { item.lnum, item.col - 1 })
+                    vim.cmd('normal! zvzz')
+                else
+                    local offset_encoding = lines[i]:match('^%d+\t([^\t]+)\t')
+                    vim.lsp.util.show_document(item.user_data, offset_encoding)
+                end
+            end
+        end
+    end
+end
+
+---@param method string
+---@param bufnr integer
+---@param clients vim.lsp.Client[]
+---@param all_entries string[]
+---@param get_params fun(client: vim.lsp.Client): table
+---@param on_result fun(result: any, ctx: table)
+---@param request_changedtick? integer Skip stale-buffer checks when nil
+---@return fun(session_id: integer)
+local function make_lsp_source(
+    method, bufnr, clients, all_entries, get_params, on_result, request_changedtick
+)
+    return function(session_id)
+        local remaining = #clients
+        local discarded_stale_response = false
+
+        local function finish()
+            remaining = remaining - 1
+            if remaining == 0 then
+                if next(all_entries) == nil and not discarded_stale_response then
+                    notify.warn('[FZF LSP] No Available Results!')
+                end
+                emit(all_entries)
+            end
+        end
+
+        for _, client in ipairs(clients) do
+            local sent = client:request(method, get_params(client), function(_, result, ctx)
+                if not is_active_session(session_id) then
+                    return
+                end
+
+                if
+                    request_changedtick ~= nil
+                    and (
+                        not vim.api.nvim_buf_is_valid(bufnr)
+                        or vim.api.nvim_buf_get_changedtick(bufnr) ~= request_changedtick
+                    )
+                then
+                    discarded_stale_response = true
+                    finish()
+                    return
+                end
+
+                on_result(result, ctx)
+                finish()
+            end, bufnr)
+
+            if not sent and is_active_session(session_id) then
+                finish()
+            end
+        end
+    end
+end
+
 --------------------------------------------------------------------------------
 -- LSP document symbols and workspace symbols
 --------------------------------------------------------------------------------
@@ -3279,123 +3376,28 @@ local function lsp_symbols(method, params, title, symbol_query, from_resume)
     local all_entries = {} -- fzf entries
     local all_items = {} -- quickfix items
 
-    local fzf_header = ':: CTRL-Q (send to quickfix), CTRL-L (send to loclist)'
-    local fzf_preview_window = '+{4}-/2'
-    if symbol_query then
-        fzf_header = ':: Query: ' .. (symbol_query == '' and '[empty]' or ansi_string(symbol_query, 'FzfRgQuery')) .. '\n' .. fzf_header
-        fzf_preview_window = fzf_preview_window .. ',down,45%'
-    end
+    local preview_window = symbol_query and '+{4}-/2,down,45%' or '+{4}-/2'
 
     local spec = {
-        ['sink*'] = function(lines)
-            local key = lines[1]
-            if key == 'ctrl-q' or key == 'ctrl-l' then
-                -- CTRL-Q: send to quickfix; CTRL-L: send to location list
-                local loclist = key == 'ctrl-l'
-                local qf_items = {}
-                for i = 2, #lines do
-                    local idx = tonumber(lines[i]:match('^(%d+)\t'))
-                    table.insert(qf_items, all_items[idx])
-                end
-                local what = { title = title, items = qf_items }
-                if loclist then
-                    setqflist(what, true)
-                else
-                    setqflist(what)
-                end
-            else
-                -- ENTER/CTRL-X/CTRL-V/CTRL-T with multiple selections
-                local action = open_file_keymaps[key]
-                for i = 2, #lines do
-                    if action ~= 'edit' then
-                        vim.cmd(action)
-                    end
-                    local idx = tonumber(lines[i]:match('^(%d+)\t'))
-                    local item = all_items[idx]
-                    local offset_encoding = lines[i]:match('^%d+\t([^\t]+)\t')
-                    if symbol_query then
-                        -- For workspace symbol
-                        vim.lsp.util.show_document(item.user_data, offset_encoding)
-                    else
-                        -- For document symbol
-                        vim.cmd("normal! m'") -- save position to jumplist
-                        vim.api.nvim_win_set_cursor(0, { item.lnum, item.col - 1 })
-                        vim.cmd('normal! zvzz')
-                    end
-                end
-            end
-        end,
-        options = get_fzf_opts(from_resume, {
-            '--delimiter',
-            '\t',
-            '--with-nth',
-            '6..',
-            '--prompt',
-            title .. '> ',
-            '--header',
-            fzf_header,
-            '--expect',
-            expect_keys({
-                extra = { 'ctrl-q', 'ctrl-l' },
-                include_defaults = true,
-            }),
-            '--preview',
-            bat_prefix .. ' --highlight-line {4} -- {3}',
-            '--preview-window',
-            fzf_preview_window,
-            '--bind',
-            make_label_bind(tildefy_home_expr('{3}:{4}:{5}')),
-            '--bind',
-            'ctrl-/:change-preview-window(right,60%|hidden|)',
-        }),
+        ['sink*'] = make_lsp_sink(all_items, title, symbol_query == nil),
+        options = get_lsp_fzf_opts(from_resume, title, preview_window, symbol_query),
     }
 
-    local function lsp_symbols_source(session_id)
-        local remaining = #clients
-        local discarded_stale_response = false
+    local source = make_lsp_source(
+        method,
+        bufnr,
+        clients,
+        all_entries,
+        function()
+            return params
+        end,
+        function(result, ctx)
+            symbols_to_entries_and_items(result, ctx, '', all_entries, all_items)
+        end,
+        symbol_query == nil and request_changedtick or nil
+    )
 
-        local function finish()
-            remaining = remaining - 1
-            if remaining == 0 then
-                if next(all_entries) == nil and not discarded_stale_response then
-                    notify.warn('[FZF LSP] No Available Results!')
-                end
-                emit(all_entries)
-            end
-        end
-
-        for _, client in ipairs(clients) do
-            local sent = client:request(method, params, function(_, result, ctx)
-                if not is_active_session(session_id) then
-                    return
-                end
-
-                -- Document symbols are tied to the requested buffer contents. Workspace symbols are
-                -- queried from the server's workspace index, so a change in the current buffer
-                -- alone does not invalidate them.
-                if
-                    symbol_query == nil
-                    and (
-                        not vim.api.nvim_buf_is_valid(bufnr)
-                        or vim.api.nvim_buf_get_changedtick(bufnr) ~= request_changedtick
-                    )
-                then
-                    discarded_stale_response = true
-                    finish()
-                    return
-                end
-
-                symbols_to_entries_and_items(result, ctx, '', all_entries, all_items)
-                finish()
-            end, bufnr)
-
-            if not sent and is_active_session(session_id) then
-                finish()
-            end
-        end
-    end
-
-    fzf(spec, lsp_symbols_source)
+    fzf(spec, source)
 end
 
 -- LSP document symbols
@@ -3497,109 +3499,30 @@ local function lsp_locations(method, title, from_resume)
     local all_items = {}
 
     local spec = {
-        ['sink*'] = function(lines)
-            local key = lines[1]
-            if key == 'ctrl-q' or key == 'ctrl-l' then
-                -- CTRL-Q: send to quickfix; CTRL-L: send to location list
-                local loclist = key == 'ctrl-l'
-                local qf_items = {}
-                for i = 2, #lines do
-                    local idx = tonumber(lines[i]:match('^%S+'))
-                    table.insert(qf_items, all_items[idx])
-                end
-                local what = { title = title, items = qf_items }
-                if loclist then
-                    setqflist(what, true)
-                else
-                    setqflist(what)
-                end
-            else
-                -- ENTER/CTRL-X/CTRL-V/CTRL-T with multiple selections
-                local action = open_file_keymaps[key]
-                for i = 2, #lines do
-                    if action ~= 'edit' then
-                        vim.cmd(action)
-                    end
-                    local idx = tonumber(lines[i]:match('^%S+'))
-                    local item = all_items[idx]
-                    local offset_encoding = lines[i]:match('^%S+%s(%S+)')
-                    vim.lsp.util.show_document(item.user_data, offset_encoding)
-                end
-            end
-        end,
-        options = get_fzf_opts(from_resume, {
-            '--delimiter',
-            '\t',
-            '--with-nth',
-            '6..',
-            '--prompt',
-            title .. '> ',
-            '--header',
-            ':: CTRL-Q (send to quickfix), CTRL-L (send to loclist)',
-            '--expect',
-            expect_keys({
-                extra = { 'ctrl-q', 'ctrl-l' },
-                include_defaults = true,
-            }),
-            '--preview',
-            bat_prefix .. ' --highlight-line {4} -- {3}',
-            '--preview-window',
-            '+{4}-/2,down,45%',
-            '--bind',
-            make_label_bind(tildefy_home_expr('{3}:{4}:{5}')),
-            '--bind',
-            'ctrl-/:change-preview-window(right,60%|hidden|)',
-        }),
+        ['sink*'] = make_lsp_sink(all_items, title, false),
+        options = get_lsp_fzf_opts(from_resume, title, '+{4}-/2,down,45%'),
     }
 
-    local function lsp_locations_source(session_id)
-        local remaining = #clients
-        local discarded_stale_response = false
-
-        local function finish()
-            remaining = remaining - 1
-            if remaining == 0 then
-                if next(all_entries) == nil and not discarded_stale_response then
-                    notify.warn('[FZF LSP] No Available Results!')
-                end
-                emit(all_entries)
-            end
-        end
-
-        for _, client in ipairs(clients) do
+    local source = make_lsp_source(
+        method,
+        bufnr,
+        clients,
+        all_entries,
+        function(client)
             local params = vim.lsp.util.make_position_params(winid, client.offset_encoding)
             if method == 'textDocument/references' then
                 ---@diagnostic disable-next-line: inject-field
                 params.context = { includeDeclaration = true }
             end
+            return params
+        end,
+        function(result, ctx)
+            locations_to_entries_and_items(result or {}, ctx, all_entries, all_items)
+        end,
+        request_changedtick
+    )
 
-            local sent = client:request(method, params, function(_, result, ctx)
-                if not is_active_session(session_id) then
-                    return
-                end
-
-                -- Locations are resolved from the position in the requested buffer, so discard
-                -- stale responses.
-                if
-                    not vim.api.nvim_buf_is_valid(bufnr)
-                    or vim.api.nvim_buf_get_changedtick(bufnr) ~= request_changedtick
-                then
-                    discarded_stale_response = true
-                    finish()
-                    return
-                end
-
-                locations_to_entries_and_items(result or {}, ctx, all_entries, all_items)
-                finish()
-            end, bufnr)
-
-            if not sent and is_active_session(session_id) then
-                finish()
-            end
-        end
-    end
-
-    fzf(spec, lsp_locations_source)
+    fzf(spec, source)
 end
 
 -- LSP definitions
@@ -3652,7 +3575,6 @@ local function diagnostics(from_resume, opts)
             local key = lines[1]
             if key == 'ctrl-q' or key == 'ctrl-l' then
                 -- CTRL-Q: send to quickfix; CTRL-L: send to location list
-                local loclist = key == 'ctrl-l'
                 local selected_diags = {}
                 for i = 2, #lines do
                     local idx = tonumber(lines[i])
@@ -3662,11 +3584,7 @@ local function diagnostics(from_resume, opts)
                 end
                 local items = vim.diagnostic.toqflist(selected_diags)
                 local what = { title = title, items = items }
-                if loclist then
-                    setqflist(what, true)
-                else
-                    setqflist(what)
-                end
+                setqflist(what, key == 'ctrl-l')
             else
                 -- ENTER/CTRL-X/CTRL-V/CTRL-T
                 local action = open_file_keymaps[key]
@@ -3701,7 +3619,6 @@ local function diagnostics(from_resume, opts)
             '--expect',
             expect_keys({
                 extra = { 'ctrl-q', 'ctrl-l' },
-                include_defaults = true,
             }),
             '--preview',
             bat_prefix .. ' --highlight-line {3} -- {2}',
@@ -5375,11 +5292,7 @@ local function tags(from_resume)
 
             if #items > 0 then
                 local what = { title = 'Tags', items = items }
-                if key == 'ctrl-q' then
-                    setqflist(what)
-                elseif key == 'ctrl-l' then
-                    setqflist(what, true)
-                end
+                setqflist(what, key == 'ctrl-l')
             end
         end,
         options = get_fzf_opts(from_resume, {
@@ -5392,7 +5305,6 @@ local function tags(from_resume)
             '--expect',
             expect_keys({
                 extra = { 'ctrl-q', 'ctrl-l' },
-                include_defaults = true,
             }),
             '--header',
             ':: CTRL-Q (send to quickfix), CTRL-L (send to loclist)',
@@ -5515,11 +5427,7 @@ local function buffer_tags(from_resume)
 
             if #items > 0 then
                 local what = { title = 'Buffer Tags', items = items }
-                if key == 'ctrl-q' then
-                    setqflist(what)
-                elseif key == 'ctrl-l' then
-                    setqflist(what, true)
-                end
+                setqflist(what, key == 'ctrl-l')
             end
         end,
         options = get_fzf_opts(from_resume, {
@@ -5532,7 +5440,6 @@ local function buffer_tags(from_resume)
             '--expect',
             expect_keys({
                 extra = { 'ctrl-q', 'ctrl-l' },
-                include_defaults = true,
             }),
             '--header',
             ':: CTRL-Q (send to quickfix), CTRL-L (send to loclist)',

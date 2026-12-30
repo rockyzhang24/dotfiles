@@ -1,35 +1,46 @@
 local notify = require('rockyz.utils.notify')
 
 -- Dotfiles setup
-local function update_git_env()
+
+-- Preserve the previous Git environment while operating on the dotfiles repository, and restore it
+-- when leaving the dotfiles directory.
+local saved_git_env
+
+local function update_dotfiles_git_env()
     local cwd = vim.fn.getcwd()
-    local config_home = vim.env.XDG_CONFIG_HOME
     local home = vim.env.HOME
+    local config_home = vim.env.XDG_CONFIG_HOME
 
-    if not config_home or not home then
-        return
+    local use_dotfiles = home and config_home and (
+        cwd == home
+        or (
+            vim.fs.relpath(config_home, cwd) ~= nil
+            and vim.fs.relpath(
+                vim.fs.joinpath(config_home, 'nvim', 'pack'), cwd
+            ) == nil
+        )
+    )
+
+    if use_dotfiles then
+        if not saved_git_env then
+            saved_git_env = {
+                git_dir = vim.env.GIT_DIR,
+                git_work_tree = vim.env.GIT_WORK_TREE,
+            }
+        end
+
+        vim.env.GIT_DIR = vim.fs.joinpath(home, 'dotfiles')
+        vim.env.GIT_WORK_TREE = home
+    elseif saved_git_env then
+        vim.env.GIT_DIR = saved_git_env.git_dir
+        vim.env.GIT_WORK_TREE = saved_git_env.git_work_tree
+        saved_git_env = nil
     end
-
-    local ok, inside_config = pcall(vim.startswith, cwd, config_home)
-    if not ok or not inside_config then
-        return
-    end
-
-    local nvim_pack_dir = vim.fs.joinpath(config_home, 'nvim', 'pack')
-    local pack_ok, inside_pack = pcall(vim.startswith, cwd, nvim_pack_dir)
-    if not pack_ok or inside_pack then
-        return
-    end
-
-    vim.env.GIT_DIR = vim.fs.joinpath(home, 'dotfiles')
-    vim.env.GIT_WORK_TREE = home
 end
 
-vim.api.nvim_create_autocmd('VimEnter', {
-    group = vim.api.nvim_create_augroup('rockyz.dotfiles', {}),
-    callback = function()
-        update_git_env()
-    end,
+vim.api.nvim_create_autocmd({ 'VimEnter', 'DirChanged' }, {
+    group = vim.api.nvim_create_augroup('rockyz.dotfiles', { clear = true }),
+    callback = update_dotfiles_git_env,
 })
 
 -- Karabiner-Elements maps CTRL-[ to ESC system wide except in Neovim

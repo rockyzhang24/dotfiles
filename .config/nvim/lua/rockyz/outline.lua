@@ -1101,15 +1101,26 @@ local function ctags_convert_symbols(tabpage, text)
         return t1.line < t2.line
     end)
 
+    ---Index children by name within each sibling list to avoid linear lookups
+    ---@type table<rockyz.outline.OutlineSymbol[], table<string, rockyz.outline.OutlineSymbol>>
+    local children_by_name = {}
+
     local function ensure_child(children, name)
-        for _, child in ipairs(children) do
-            if child.name == name then
-                return child
-            end
+        local index = children_by_name[children]
+        if not index then
+            index = {}
+            children_by_name[children] = index
         end
-        local new = { name = name, children = {} }
-        table.insert(children, new)
-        return new
+
+        local child = index[name]
+        if child then
+            return child
+        end
+
+        child = { name = name, children = {} }
+        index[name] = child
+        table.insert(children, child)
+        return child
     end
 
     for _, tag in ipairs(tags) do

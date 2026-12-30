@@ -848,9 +848,14 @@ local function open_files(key, filepaths)
     if not action then
         return
     end
+
     for _, filepath in ipairs(filepaths) do
-        if action ~= 'edit' or vim.fn.fnamemodify(filepath, ':p') ~= vim.fn.expand('%:p') then
-            vim.cmd(action .. ' ' .. vim.fn.fnameescape(filepath))
+        local path = vim.fn.fnamemodify(filepath, ':p')
+
+        if not vim.uv.fs_stat(path) then
+            notify.warn('[FZF] File does not exist: ' .. path)
+        elseif action ~= 'edit' or path ~= vim.fn.expand('%:p') then
+            vim.cmd(action .. ' ' .. vim.fn.fnameescape(path))
         end
     end
 end
@@ -3924,13 +3929,7 @@ local function git_status(from_resume)
             local filepaths = {}
 
             for i = 2, #lines do
-                local filepath = root_dir .. '/' .. lines[i]
-
-                if vim.uv.fs_stat(filepath) then
-                    filepaths[#filepaths + 1] = filepath
-                else
-                    notify.warn('[FZF] File does not exist: ' .. filepath)
-                end
+                filepaths[#filepaths + 1] = root_dir .. '/' .. lines[i]
             end
 
             open_files(lines[1], filepaths)

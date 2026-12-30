@@ -4972,7 +4972,12 @@ local function git_remotes(from_resume)
                 include_defaults = false,
             }),
             '--preview',
-            "git -C " .. escaped_root_dir .. " log --oneline --graph --date=short --color=always --pretty='format:%C(auto)%cd %h%d %s' {1}/$(git -C " .. escaped_root_dir .. " rev-parse --abbrev-ref HEAD)",
+            'remote={1}; '
+                .. 'output=$(git -C ' .. escaped_root_dir
+                .. " log --max-count=100 --graph --date=short --color=always --pretty='format:%C(auto)%cd %h%d %s'"
+                .. ' --remotes="$remote" --); '
+                .. 'if [[ -n "$output" ]]; then printf "%s\\n" "$output"; '
+                .. 'else git -C ' .. escaped_root_dir .. ' remote show -n "$remote"; fi',
             '--preview-window',
             'right,70%',
             '--bind',

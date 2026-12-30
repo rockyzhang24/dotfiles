@@ -5,7 +5,7 @@
       "src": "https://github.com/L3MON4D3/LuaSnip"
     },
     "SchemaStore.nvim": {
-      "rev": "c0d0c784f2be152608edd9ce14d0a5142f0f2891",
+      "rev": "9653e27aa10ea31111e265f17702a9ccc8db7a0e",
       "src": "https://github.com/b0o/SchemaStore.nvim"
     },
     "blink.cmp": {
@@ -26,8 +26,8 @@
       "src": "https://github.com/dhananjaylatkar/cscope_maps.nvim"
     },
     "diffs.nvim": {
-      "rev": "75b26d8d810c2132d9b43169647e962860058db2",
-      "src": "https://github.com/barrettruth/diffs.nvim"
+      "rev": "ab50de2f858030b8b4fc68870db79cd5c45f5a05",
+      "src": "https://forge.barrettruth.com/barrettruth/diffs.nvim"
     },
     "eregex.vim": {
       "rev": "950027d5942c7dc5f4cbcfdea7df360da9360697",
@@ -62,7 +62,7 @@
       "src": "https://github.com/mfussenegger/nvim-treehopper"
     },
     "nvim-treesitter": {
-      "rev": "8ba77e79d8d734ac2184bfee0aaff397d3eb7f49",
+      "rev": "799ee3486d9d11f809252d3674a621964c91d9c1",
       "src": "https://github.com/nvim-treesitter/nvim-treesitter"
     },
     "nvim-treesitter-context": {
@@ -78,7 +78,7 @@
       "src": "https://github.com/windwp/nvim-ts-autotag"
     },
     "nvim-web-devicons": {
-      "rev": "a4ae0b8c865d28e45eb364168ec0548cc54ab82b",
+      "rev": "1058ecdb7f3b6395dd464b02581ee0e4b1ff44d9",
       "src": "https://github.com/nvim-tree/nvim-web-devicons"
     },
     "quick-scope": {
@@ -102,7 +102,7 @@
       "src": "https://github.com/godlygeek/tabular"
     },
     "tagbar": {
-      "rev": "07cb8247487208124978daff8e13624667635457",
+      "rev": "9a10ce77fe52c147d52af15ef8ffc77b0da5338f",
       "src": "https://github.com/preservim/tagbar"
     },
     "treesj": {
@@ -110,7 +110,7 @@
       "src": "https://github.com/Wansmer/treesj"
     },
     "undotree": {
-      "rev": "4725ab781112592e8cf13e457d4c13a038c9ebd0",
+      "rev": "30e9705897f3c4a58a883f5350eaa6c36179d7ac",
       "src": "https://github.com/mbbill/undotree"
     },
     "vim-ReplaceWithRegister": {
@@ -190,7 +190,7 @@
       "src": "https://github.com/justinmk/vim-sneak"
     },
     "vim-startuptime": {
-      "rev": "b53964ec6c204667b3e4db314edd2d950f29b5d3",
+      "rev": "e7630852b3cc60b0367af633c719120f40b7459d",
       "src": "https://github.com/dstein64/vim-startuptime"
     },
     "vim-surround": {

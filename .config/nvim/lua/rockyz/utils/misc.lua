@@ -58,21 +58,21 @@ end
 ---Reference: https://gist.github.com/tpope/287147
 function M.align_markdown_table()
     local table_pattern = '^%s*|%s.*%s|%s*$'
-    local current_line_number = vim.fn.current_line_number('.')
-    local previous_line = vim.fn.getline(current_line_number - 1)
+    local cursor_lnum, cursor_col = unpack(vim.api.nvim_win_get_cursor(0))
+    cursor_col = cursor_col + 1
+    local prev_line = vim.fn.getline(cursor_lnum - 1)
     local current_line = vim.fn.getline('.')
-    local next_line = vim.fn.getline(current_line_number + 1)
-    local cursor_column = vim.fn.col('.')
+    local next_line = vim.fn.getline(cursor_lnum + 1)
     if
-        vim.fn.exists(':Tabularize')
+        vim.fn.exists(':Tabularize') == 2
         and current_line:match('^%s*|')
-        and (previous_line:match(table_pattern) or next_line:match(table_pattern))
+        and (prev_line:match(table_pattern) or next_line:match(table_pattern))
     then
-        local bar_count = #current_line:sub(1, cursor_column):gsub('[^|]', '')
-        local cell_offset = #vim.fn.matchstr(current_line:sub(1, cursor_column), '.*|\\s*\\zs.*')
+        local bar_count = #current_line:sub(1, cursor_col):gsub('[^|]', '')
+        local cell_offset = #vim.fn.matchstr(current_line:sub(1, cursor_col), '.*|\\s*\\zs.*')
         vim.cmd('Tabularize/|/l1')
         vim.cmd('normal! 0')
-        vim.fn.search(('[^|]*|'):rep(bar_count) .. ('\\s\\{-\\}'):rep(cell_offset), 'ce', current_line_number)
+        vim.fn.search(('[^|]*|'):rep(bar_count) .. ('\\s\\{-\\}'):rep(cell_offset), 'ce', cursor_lnum)
     end
 end
 

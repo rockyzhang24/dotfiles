@@ -26,12 +26,6 @@ vim.api.nvim_create_autocmd('ColorScheme', {
     end,
 })
 
----@class DiagnosticCounts
----@field current_window integer Number of errors and warnings in the current window
----@field total integer Total number of errors and warnings across all windows in the tabpage
----@field total_error integer Total number of errors across all windows in the tabpage
----@field total_warn integer Total number of warnings across all windows in the tabpage
-
 ---@class TablineSection
 ---@field formatted string Text with tabline format sequences (e.g., highlight group %#...#, mouse
 ---click targets %iT, etc)
@@ -103,48 +97,30 @@ local function display_width(text)
     return vim.api.nvim_strwidth(text)
 end
 
+---Return the highlight for the highest diagnostic severity in the tabpage
 ---@param tabpage integer
----@return DiagnosticCounts
-local function collect_diagnostic_counts(tabpage)
-    local current_winid = vim.api.nvim_tabpage_get_win(tabpage)
-
-    local current_window = 0 -- Diagnostic count of the current window in the tabpage
-    local total_error = 0 -- Total error count across all windows in the tabpage
-    local total_warn = 0 -- Total warning count across all windows in the tabpage
+---@param is_current boolean
+---@return string?
+local function get_diagnostic_highlight(tabpage, is_current)
+    local has_warn = false
+    local severity = vim.diagnostic.severity
 
     for _, winid in ipairs(vim.api.nvim_tabpage_list_wins(tabpage)) do
         local bufnr = vim.api.nvim_win_get_buf(winid)
         local counts = diagnostic_utils.count(bufnr)
 
-        local error = counts[vim.diagnostic.severity.ERROR] or 0
-        local warn = counts[vim.diagnostic.severity.WARN] or 0
+        if (counts[severity.ERROR] or 0) > 0 then
+            return is_current and 'TabErrorActive' or 'TabError'
+        end
 
-        total_error = total_error + error
-        total_warn = total_warn + warn
-
-        if winid == current_winid then
-            current_window = error + warn
+        if (counts[severity.WARN] or 0) > 0 then
+            has_warn = true
         end
     end
 
-    return {
-        current_window = current_window,
-        total = total_error + total_warn,
-        total_error = total_error,
-        total_warn = total_warn,
-    }
-end
-
----@param diagnostic_counts DiagnosticCounts
----@param is_current boolean
----@return string
-local function get_diagnostic_highlight(diagnostic_counts, is_current)
-    if diagnostic_counts.total_error > 0 then
-        return is_current and 'TabErrorActive' or 'TabError'
-    elseif diagnostic_counts.total_warn > 0 then
+    if has_warn then
         return is_current and 'TabWarnActive' or 'TabWarn'
     end
-    return ''
 end
 
 ---@param index integer
@@ -249,56 +225,10 @@ local function build_title_section(winid, is_current, title_highlight)
             visible = icon .. ' ' .. title,
         }
     end
+
     return {
-        formatted = icons.misc.file .. ' ' .. formatted_title,
+        formatted = string.format('%%#%s#%s %s', title_highlight, icons.misc.file, formatted_title),
         visible = icons.misc.file .. ' ' .. title,
-    }
-end
-
----@param diagnostic_counts DiagnosticCounts
----@param diagnostic_highlight string
----@param tab_highlight string
----@param modified boolean
----@return TablineSection
-local function build_status(diagnostic_counts, diagnostic_highlight, tab_highlight, modified)
-    local formatted_parts = {}
-    local visible_parts = {}
-
-    -- (1). Diagnostic info
-    -- Display current-window and tabpage-wide diagnostic counts
-    if diagnostic_counts.total > 0 then
-        table.insert(
-            formatted_parts,
-            string.format(
-                '%%#%s#[%s/%s]%%#%s#',
-                diagnostic_highlight,
-                diagnostic_counts.current_window,
-                diagnostic_counts.total,
-                tab_highlight
-            )
-        )
-        table.insert(
-            visible_parts,
-            string.format('[%s/%s]', diagnostic_counts.current_window, diagnostic_counts.total)
-        )
-    end
-
-    -- (2). "Modified" indicator
-    if modified then
-        if diagnostic_counts.total > 0 then
-            table.insert(
-                formatted_parts,
-                string.format('%%#%s#[+]%%#%s#', diagnostic_highlight, tab_highlight)
-            )
-        else
-            table.insert(formatted_parts, '[+]')
-        end
-        table.insert(visible_parts, '[+]')
-    end
-
-    return {
-        formatted = table.concat(formatted_parts),
-        visible = table.concat(visible_parts),
     }
 end
 
@@ -323,10 +253,6 @@ local function build_tab(index, tabpage, current_tabpage)
     local is_current = tabpage == current_tabpage
     local tab_highlight = is_current and 'TabLineSel' or 'TabLine'
 
-    local diagnostic_counts = collect_diagnostic_counts(tabpage)
-
-    local diagnostic_highlight = get_diagnostic_highlight(diagnostic_counts, is_current)
-
     -- Formatted sections contain tabline format sequences
     local parts = {}
     -- Visible sections (i.e., plain text) are used for width calculation
@@ -342,19 +268,18 @@ local function build_tab(index, tabpage, current_tabpage)
     append_section(parts, visible_parts, number)
 
     -- Icon and title
-    local title_highlight = diagnostic_highlight ~= '' and diagnostic_highlight or tab_highlight
+    local title_highlight = get_diagnostic_highlight(tabpage, is_current) or tab_highlight
     local title = build_title_section(winid, is_current, title_highlight)
     append_section(parts, visible_parts, title)
 
-    -- Status
-    local modified = vim.bo[bufnr].modified
-    local status = build_status(
-        diagnostic_counts,
-        diagnostic_highlight,
-        tab_highlight,
-        modified
-    )
-    append_section(parts, visible_parts, status)
+    -- Modification indicator
+    if vim.bo[bufnr].modified then
+        append_section(parts, visible_parts, {
+            formatted = string.format('%%#%s#[+]%%#%s#', title_highlight, tab_highlight),
+            visible = '[+]',
+        })
+    end
+
 
     return {
         formatted = string.format(

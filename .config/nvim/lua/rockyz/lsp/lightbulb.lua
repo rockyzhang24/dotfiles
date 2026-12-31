@@ -216,8 +216,8 @@ local function update_lightbulb()
     local lightbulb_line = get_lightbulb_line() - 1 -- 0-based for extmark
     local clients = vim.lsp.get_clients({ bufnr = bufnr, method = CODE_ACTION_METHOD })
 
-    -- Ignore stale LSP responses. Code action requests are asynchronous, so an older request may
-    -- finish after the cursor has already moved.
+    -- Reject stale LSP responses if a newer request has been sent, the window has switched buffers,
+    -- or the buffer contents or cursor position have changed.
     vim.w[winid].bulb_version = (vim.w[winid].bulb_version or 0) + 1
     local request_id = vim.w[winid].bulb_version
 
@@ -231,6 +231,8 @@ local function update_lightbulb()
     local cursor_row, cursor_col = unpack(vim.api.nvim_win_get_cursor(0))
     local cursor_lnum = cursor_row - 1 -- 0-indexed
 
+    local changedtick = vim.api.nvim_buf_get_changedtick(bufnr)
+
     for _, client in ipairs(clients) do
         local params = make_code_action_params(client, winid, bufnr, cursor_lnum, cursor_col)
         local request_sent = client:request(CODE_ACTION_METHOD, params, function(_, result, _)
@@ -240,7 +242,13 @@ local function update_lightbulb()
                 or not vim.api.nvim_buf_is_valid(bufnr)
                 or vim.api.nvim_win_get_buf(winid) ~= bufnr
                 or vim.w[winid].bulb_version ~= request_id
+                or vim.api.nvim_buf_get_changedtick(bufnr) ~= changedtick
             then
+                return
+            end
+
+            local cursor = vim.api.nvim_win_get_cursor(winid)
+            if cursor[1] ~= cursor_row or cursor[2] ~= cursor_col then
                 return
             end
 

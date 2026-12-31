@@ -160,53 +160,60 @@ local function is_position_in_range(position, range)
 end
 
 ---@param is_closer fun(table, table): boolean
-local function move_to_highlight(is_closer)
+---@param count integer
+local function move_to_highlight(is_closer, count)
     local method = 'textDocument/documentHighlight'
-    local current_bufnr = vim.api.nvim_get_current_buf()
-    local clients = vim.lsp.get_clients({ bufnr = current_bufnr, method = method })
-    if not next(clients) then
+    local bufnr = vim.api.nvim_get_current_buf()
+    local clients = vim.lsp.get_clients({ bufnr = bufnr, method = method })
+
+    if #clients == 0 then
         return
     end
 
-    local current_winid = vim.api.nvim_get_current_win()
-    local cursor_row, cursor_col = unpack(vim.api.nvim_win_get_cursor(current_winid))
-    cursor_row = cursor_row - 1
+    local winid = vim.api.nvim_get_current_win()
+    local row, col = unpack(vim.api.nvim_win_get_cursor(winid))
+    local changedtick = vim.api.nvim_buf_get_changedtick(bufnr)
     local cursor_range = {
-        start = { line = cursor_row, character = cursor_col },
+        start = { line = row - 1, character = col },
     }
 
-    local remaining = #clients
-    local closest = nil
-
-    ---@param result lsp.DocumentHighlight[]|nil
-    local function on_result(_, result, ctx)
-        local client = vim.lsp.get_client_by_id(ctx.client_id)
-
-        if client then
-            local offset_encoding = client.offset_encoding
-
-            -- Cache only the lines needed for this response to avoid repeated full buffer reads
-            local lines_by_row = {}
-
-            for _, hl in ipairs(result or {}) do
-                local hl_range = lsp_range_to_vim_range(current_bufnr, hl.range, offset_encoding, lines_by_row)
-                local cursor_inside_range = is_position_in_range(cursor_range.start, hl_range)
-                if
-                    not cursor_inside_range
-                    and is_closer(cursor_range, hl_range)
-                    and (closest == nil or is_closer(hl_range, closest))
-                    then
-                        closest = hl_range
-                    end
-                end
+    local function context_is_valid()
+        if vim.api.nvim_get_current_win() ~= winid
+            or vim.api.nvim_get_current_buf() ~= bufnr
+            or vim.api.nvim_buf_get_changedtick(bufnr) ~= changedtick
+        then
+            return false
         end
 
-        remaining = remaining - 1
+        local cursor = vim.api.nvim_win_get_cursor(winid)
+        return cursor[1] == row and cursor[2] == col
     end
 
+    local remaining = #clients
+    local accepting = true
+    local ranges = {}
+    local lines_by_row = {}
+
     for _, client in ipairs(clients) do
-        local params = vim.lsp.util.make_position_params(current_winid, client.offset_encoding)
-        local request_sent = client:request(method, params, on_result, current_bufnr)
+        local params = vim.lsp.util.make_position_params(winid, client.offset_encoding)
+
+        local request_sent = client:request(method, params, function(err, result)
+            remaining = remaining - 1
+
+            if not accepting or err or not result or not context_is_valid() then
+                return
+            end
+
+            for _, hl in ipairs(result) do
+                ranges[#ranges + 1] = lsp_range_to_vim_range(
+                    bufnr,
+                    hl.range,
+                    client.offset_encoding,
+                    lines_by_row
+                )
+            end
+        end, bufnr)
+
         if not request_sent then
             remaining = remaining - 1
         end
@@ -215,28 +222,108 @@ local function move_to_highlight(is_closer)
     vim.wait(1000, function()
         return remaining == 0
     end)
+    accepting = false
 
-    if
-        vim.api.nvim_win_is_valid(current_winid)
-        and vim.api.nvim_win_get_buf(current_winid) == current_bufnr
-        and closest
-    then
-        vim.api.nvim_win_set_cursor(
-            current_winid,
-            { closest.start.line + 1, closest.start.character }
-        )
+    if not context_is_valid() then
+        return
+    end
+
+    -- A single request batch returns all highlights. Sort them in the movement direction and
+    -- advance locally instead of requesting again for each count.
+    table.sort(ranges, is_closer)
+    local target = cursor_range
+
+    for _, range in ipairs(ranges) do
+        if is_closer(target, range) and not is_position_in_range(target.start, range) then
+            target = range
+            count = count - 1
+
+            if count == 0 then
+                break
+            end
+        end
+    end
+
+    if target ~= cursor_range then
+        vim.api.nvim_win_set_cursor(winid, {
+            target.start.line + 1,
+            target.start.character,
+        })
     end
 end
 
 function M.next_highlight()
-    for _ = 1, vim.v.count1 do
-        move_to_highlight(is_before)
-    end
+    move_to_highlight(is_before, vim.v.count1)
 end
 
 function M.prev_highlight()
-    for _ = 1, vim.v.count1 do
-        move_to_highlight(function(x, y) return is_before(y, x) end)
+    move_to_highlight(function(x, y)
+        return is_before(y, x)
+    end, vim.v.count1)
+end
+
+-- Document highlights belong to the active cursor position. Use a unique token for each request
+-- batch to reject responses from obsolete requests.
+local active_highlight_request
+
+---@param bufnr integer
+local function clear_document_highlights(bufnr)
+    active_highlight_request = nil
+    vim.lsp.util.buf_clear_references(bufnr)
+end
+
+---@param bufnr integer
+local function document_highlight(bufnr)
+    local winid = vim.api.nvim_get_current_win()
+
+    if vim.api.nvim_get_current_buf() ~= bufnr then
+        return
+    end
+
+    local method = 'textDocument/documentHighlight'
+    local clients = vim.lsp.get_clients({ bufnr = bufnr, method = method })
+
+    if #clients == 0 then
+        clear_document_highlights(bufnr)
+        return
+    end
+
+    local request = {}
+    active_highlight_request = request
+
+    local changedtick = vim.api.nvim_buf_get_changedtick(bufnr)
+    local row, col = unpack(vim.api.nvim_win_get_cursor(winid))
+    local cleared = false
+
+    for _, client in ipairs(clients) do
+        local params = vim.lsp.util.make_position_params(winid, client.offset_encoding)
+
+        client:request(method, params, function(err, result)
+            if err
+                or active_highlight_request ~= request
+                or vim.api.nvim_get_current_win() ~= winid
+                or vim.api.nvim_get_current_buf() ~= bufnr
+                or vim.api.nvim_buf_get_changedtick(bufnr) ~= changedtick
+            then
+                return
+            end
+
+            local cursor = vim.api.nvim_win_get_cursor(winid)
+            if cursor[1] ~= row or cursor[2] ~= col then
+                return
+            end
+
+            -- Clear the previous batch only once, allowing results from multiple clients in the
+            -- current batch to accumulate.
+            if not cleared then
+                vim.lsp.util.buf_clear_references(bufnr)
+                cleared = true
+            end
+
+            if result then
+                vim.lsp.util.buf_highlight_references(bufnr, result, client.offset_encoding)
+            end
+        end, bufnr)
     end
 end
 
@@ -420,18 +507,26 @@ local function on_attach(client, bufnr)
     -- Document highlight
     if client:supports_method('textDocument/documentHighlight') then
         local document_highlight_group = vim.api.nvim_create_augroup(('rockyz.lsp.document_highlight.%d'):format(bufnr), { clear = true })
+
         vim.api.nvim_create_autocmd({ 'CursorHold', 'InsertLeave' }, {
             group = document_highlight_group,
             buffer = bufnr,
-            callback = function()
-                vim.lsp.buf.document_highlight()
+            callback = function(ev)
+                document_highlight(ev.buf)
             end,
         })
-        vim.api.nvim_create_autocmd({ 'CursorMoved', 'InsertEnter', 'BufLeave' }, {
+
+        vim.api.nvim_create_autocmd({
+            'CursorMoved',
+            'InsertEnter',
+            'BufLeave',
+            'WinLeave',
+            'TextChanged',
+        }, {
             group = document_highlight_group,
             buffer = bufnr,
-            callback = function()
-                vim.lsp.buf.clear_references()
+            callback = function(ev)
+                clear_document_highlights(ev.buf)
             end,
         })
 

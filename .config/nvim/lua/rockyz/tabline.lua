@@ -1,10 +1,10 @@
 -- Render the tabline with per-tab metadata and a centered viewport.
 --
 -- The structure of each tab:
--- Indicator Tab_number. Icon Title Diagnostic_info Modification_indicator
+-- Indicator Tab_number. Icon Title Modification_indicator
 --                        ^     ^
 --                        |_____|
---                           |___ build_title_section()
+--                           |_____ build_title_section()
 
 local M = {}
 
@@ -56,31 +56,43 @@ end
 
 ---Create a centered viewport around the current tab
 ---@param current integer Current tabpage index
----@param widths table<integer, integer> A map from tabpage number to its **visible** width
+---@param total integer Total number of tabpages
+---@param get_width fun(index: integer): integer
 ---@param available_width integer Maximum width for the tab area
 ---@return integer left The tabpage number of the leftmost tab of the viewport
 ---@return integer right The tabpage number of the rightmost tab of the viewport
-local function compute_viewport(current, widths, available_width)
-    local sum = widths[current]
-    local left = current
-    local right = current
+local function compute_viewport(current, total, get_width, available_width)
+    local left_indicator_width = vim.api.nvim_strwidth(icons.misc.left_double_chevron .. '  ')
+    local right_indicator_width = vim.api.nvim_strwidth(icons.misc.right_double_chevron)
+
+    local left, right = current, current
+
+    -- Reserve space for overflow indicators while tabs are hidden on either side
+    local used_width = get_width(current)
+        + (left > 1 and left_indicator_width or 0)
+        + (right < total and right_indicator_width or 0)
 
     while true do
         local expanded = false
 
-        -- Try to expand to the left tab
-        local wl = widths[left - 1] or math.huge
-        if sum + wl <= available_width then
-            left = left - 1
-            sum = sum + wl
-            expanded = true
+        -- Reclaim the left indicator's width when reaching the first tab
+        if left > 1 then
+            local extra_width = get_width(left - 1) - (left == 2 and left_indicator_width or 0)
+            if used_width + extra_width <= available_width then
+                left = left - 1
+                used_width = used_width + extra_width
+                expanded = true
+            end
         end
-        -- Try to expand to the right tab
-        local wr = widths[right + 1] or math.huge
-        if sum + wr <= available_width then
-            right = right + 1
-            sum = sum + wr
-            expanded = true
+
+        -- Reclaim the right indicator's width when reaching the last tab
+        if right < total then
+            local extra_width = get_width(right + 1) - (right == total - 1 and right_indicator_width or 0)
+            if used_width + extra_width <= available_width then
+                right = right + 1
+                used_width = used_width + extra_width
+                expanded = true
+            end
         end
 
         if not expanded then
@@ -280,7 +292,6 @@ local function build_tab(index, tabpage, current_tabpage)
         })
     end
 
-
     return {
         formatted = string.format(
             '%%#%s#%s ',
@@ -296,53 +307,35 @@ function M.render()
     local tabpages = vim.api.nvim_list_tabpages()
     local current_tabpage = vim.api.nvim_get_current_tabpage()
 
-    ---@type TablineSection[]
-    local tabs = {}
-
-    -- Build formatted and visible sections for each tab
-    for i, tabpage in ipairs(tabpages) do
-        local tab = build_tab(i, tabpage, current_tabpage)
-        table.insert(tabs, tab)
-    end
-
-    -- Calculate the centered scrollable viewport
-    local total = #tabs
+    local total = #tabpages
     local current_tab_index = vim.api.nvim_tabpage_get_number(current_tabpage)
+
+    ---@type table<integer, TablineSection>
+    local tabs = {}
 
     ---@type table<integer, integer>
     local widths = {}
 
-    for i, tab in ipairs(tabs) do
-        widths[i] = display_width(tab.visible)
+    ---Build tabs lazily as the viewport expands, and cache their widths for this render
+    ---@param index integer
+    ---@return integer
+    local function get_width(index)
+        if not widths[index] then
+            local tab = build_tab(index, tabpages[index], current_tabpage)
+            tabs[index] = tab
+            widths[index] = display_width(tab.visible)
+        end
+        return widths[index]
     end
 
     local count = string.format('[%s/%s]', current_tab_index, total)
     local count_width = display_width(count)
 
     local available_width = vim.o.columns - count_width
-    local has_left, has_right = false, false
-    local left, right
 
-    -- Adding an overflow indicator reduces available width and may hide tabs on the other side
-    -- Recalculate until both indicators reflect the final viewport
-    while true do
-        left, right = compute_viewport(current_tab_index, widths, available_width)
-
-        local needs_left = left > 1
-        local needs_right = right < total
-        if needs_left == has_left and needs_right == has_right then
-            break
-        end
-
-        if needs_left and not has_left then
-            has_left = true
-            available_width = available_width - display_width(icons.misc.left_double_chevron .. '  ')
-        end
-        if needs_right and not has_right then
-            has_right = true
-            available_width = available_width - display_width(icons.misc.right_double_chevron)
-        end
-    end
+    local left, right = compute_viewport(current_tab_index, total, get_width, available_width)
+    local has_left = left > 1
+    local has_right = right < total
 
     -- Assemble the final tabline string:
     -- [optional 󰄽] [tab1] [tab2] ... [tabn] [optional 󰄾]          [right-aligned count]

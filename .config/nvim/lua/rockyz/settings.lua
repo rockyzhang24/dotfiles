@@ -121,31 +121,61 @@ vim.o.foldtext = ''
 
 local fold_augroup = vim.api.nvim_create_augroup('rockyz.fold', { clear = true })
 
+---@param bufnr integer
+---@param initialize_only? boolean
+local function setup_folding(bufnr, initialize_only)
+    local foldexpr, foldtext
+
+    if vim.b[bufnr].lsp_folding_enabled then
+        foldexpr = 'v:lua.vim.lsp.foldexpr()'
+        foldtext = 'v:lua.vim.lsp.foldtext()'
+    elseif vim.bo[bufnr].filetype ~= 'bigfile' and vim.treesitter.get_parser(bufnr) then
+        foldexpr = 'v:lua.vim.treesitter.foldexpr()'
+        foldtext = ''
+    else
+        return
+    end
+
+    -- Folding options are window-local, so configure every window displaying this buffer.
+    for _, winid in ipairs(vim.api.nvim_list_wins()) do
+        if vim.api.nvim_win_get_buf(winid) == bufnr then
+            -- Set only the local values to avoid affecting other buffers subsequently displayed in
+            -- this window.
+            local wo = vim.wo[winid][0]
+
+            -- On BufWinEnter, initialize folding only if the default settings are still in use,
+            -- preserving custom fold views.
+            if not initialize_only or (wo.foldmethod == 'indent' and wo.foldexpr == '0') then
+                wo.foldexpr = foldexpr
+                wo.foldtext = foldtext
+                wo.foldmethod = 'expr'
+            end
+        end
+    end
+end
+
 vim.api.nvim_create_autocmd('LspAttach', {
     group = fold_augroup,
     callback = function(ev)
         local bufnr = ev.buf
         local client = vim.lsp.get_client_by_id(ev.data.client_id)
-        if client and client:supports_method('textDocument/foldingRange') then
-            vim.wo.foldmethod = 'expr'
-            vim.wo.foldexpr = 'v:lua.vim.lsp.foldexpr()'
-            vim.wo.foldtext = 'v:lua.vim.lsp.foldtext()'
+        if client
+            and client:supports_method('textDocument/foldingRange')
+            and not vim.b[bufnr].lsp_folding_enabled
+        then
             vim.b[bufnr].lsp_folding_enabled = true
+            setup_folding(bufnr)
         end
     end,
 })
 
-vim.api.nvim_create_autocmd('FileType', {
+vim.api.nvim_create_autocmd({ 'FileType', 'BufWinEnter' }, {
     group = fold_augroup,
     callback = function(ev)
-        local bufnr = ev.buf
-        if vim.bo[bufnr].filetype ~= 'bigfile' and not vim.b[bufnr].lsp_folding_enabled then
-            local has_parser, _ = pcall(vim.treesitter.get_parser, ev.buf)
-            if has_parser then
-                vim.wo.foldmethod = 'expr'
-                vim.wo.foldexpr = 'v:lua.vim.treesitter.foldexpr()'
-            end
+        if ev.event == 'FileType' and vim.b[ev.buf].lsp_folding_enabled then
+            return
         end
+        setup_folding(ev.buf, ev.event == 'BufWinEnter')
     end,
 })
 

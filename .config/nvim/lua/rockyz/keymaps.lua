@@ -232,50 +232,72 @@ vim.keymap.set('x', 'A', function()
     return visual_multicursor_insert('A')
 end, { expr = true })
 
+---@param mode 'shallow'|'search'
+local function toggle_fold_view(mode)
+    local wo = vim.wo[0][0]
+
+    -- Folding options are local to a buffer within a window, so store the saved options per
+    -- buffer-window pair.
+    local win_key = tostring(vim.api.nvim_get_current_win())
+    local views = vim.b.fold_views or {}
+    local prev = views[win_key]
+
+    -- Restore the active view before toggling it off or switching to another view
+    if prev then
+        if prev.mode == 'shallow' then
+            wo.foldnestmax = prev.foldnestmax
+            wo.foldmethod = prev.foldmethod
+            wo.foldlevel = prev.foldlevel
+            vim.cmd('silent! 1,$foldopen!')
+        else
+            wo.foldexpr = prev.foldexpr
+            wo.foldmethod = prev.foldmethod
+            wo.foldcolumn = prev.foldcolumn
+            wo.foldlevel = prev.foldlevel
+            vim.cmd.redraw()
+        end
+
+        views[win_key] = nil
+
+        if prev.mode == mode then
+            vim.b.fold_views = next(views) and views or nil
+            return
+        end
+    end
+
+    local opts = {
+        mode = mode,
+        foldmethod = wo.foldmethod,
+        foldlevel = wo.foldlevel,
+    }
+
+    if mode == 'shallow' then
+        opts.foldnestmax = wo.foldnestmax
+        wo.foldmethod = 'indent'
+        wo.foldnestmax = 2
+    else
+        opts.foldexpr = wo.foldexpr
+        opts.foldcolumn = wo.foldcolumn
+        wo.foldexpr = [[(getline(v:lnum)=~@/)?0:(getline(v:lnum-1)=~@/)||(getline(v:lnum+1)=~@/)?1:2]]
+        wo.foldmethod = 'expr'
+        wo.foldcolumn = '2'
+    end
+
+    wo.foldlevel = 0
+    views[win_key] = opts
+    vim.b.fold_views = views
+end
+
 -- Toggle a shallow fold view for quick code overview
 vim.keymap.set('n', 'yoz', function()
-    if vim.w.shallow_outline_enabled then
-        local prev_opts = vim.w.shallow_outline_prev_opts
-        vim.wo.foldmethod = prev_opts.foldmethod
-        vim.wo.foldnestmax = prev_opts.foldnestmax
-        vim.wo.foldlevel = prev_opts.foldlevel
-        vim.cmd('1,$foldopen!')
-        vim.w.shallow_outline_enabled = false
-    else
-        vim.w.shallow_outline_prev_opts = {
-            foldmethod = vim.wo.foldmethod,
-            foldnestmax = vim.wo.foldnestmax,
-            foldlevel = vim.wo.foldlevel,
-        }
-        vim.wo.foldmethod = 'indent'
-        vim.wo.foldnestmax = 2
-        vim.wo.foldlevel = 0
-        vim.w.shallow_outline_enabled = true
-    end
+    toggle_fold_view('shallow')
 end)
 
 -- Toggle a fold view to preview search matching
 -- Source: https://vim.fandom.com/wiki/Folding_with_Regular_Expression
 vim.keymap.set('n', 'z/', function()
-    if vim.w.preview_search_matching then
-        local prev_opts = vim.w.preview_search_matching_prev_opts
-        vim.wo.foldmethod = prev_opts.foldmethod
-        vim.wo.foldexpr = prev_opts.foldexpr
-        vim.wo.foldlevel = prev_opts.foldlevel
-        vim.wo.foldcolumn = prev_opts.foldcolumn
-        vim.cmd.redraw()
-        vim.w.preview_search_matching = false
-    else
-        vim.w.preview_search_matching_prev_opts = {
-            foldmethod = vim.wo.foldmethod,
-            foldexpr = vim.wo.foldexpr,
-            foldlevel = vim.wo.foldlevel,
-            foldcolumn = vim.wo.foldcolumn,
-        }
-        vim.w.preview_search_matching = true
-        return ':setlocal foldexpr=(getline(v:lnum)=~@/)?0:(getline(v:lnum-1)=~@/)\\|\\|(getline(v:lnum+1)=~@/)?1:2 foldmethod=expr foldlevel=0 foldcolumn=2<CR>'
-    end
-end, { expr = true })
+    toggle_fold_view('search')
+end)
 
 -- Enhanced Ctrl-G (borrowed from justinmk's config, check justinmk/vim-ug)
 local function ctrl_g()

@@ -3,7 +3,7 @@
 --
 -- A scope consists of two parts: the body and the border.
 --
--- get_scope(line, col, opts) returns a table that contains the information about the scope of the line.
+-- get_scope(line, col, conf) returns a table that contains the information about the scope of the line.
 -- A scope may have top and bottom border, or just one top border (e.g., the scope in python)
 --
 -- {
@@ -129,7 +129,7 @@ local current = {
 ---@param overrides? IndentScopeConfig
 ---@return IndentScopeConfig
 local function get_config(overrides)
-    return vim.tbl_deep_extend('force', vim.deepcopy(default_config), vim.b.indentscope_config or {}, overrides or {})
+    return vim.tbl_extend('force', default_config, vim.b.indentscope_config or {}, overrides or {})
 end
 
 local blank_indent_resolvers = {
@@ -275,19 +275,19 @@ local border_resolvers = {
 
 ---@param line? integer Input line number. Defaults to the cursor line.
 ---@param col? integer Input column. Defaults to the cursor column when `indent_at_cursor_col` is enabled.
----@param opts? IndentScopeConfig
+---@param conf? IndentScopeConfig Fully resolved config. Defaults to the current buffer config.
 ---@return IndentScope
-local function get_scope(line, col, opts)
-    opts = get_config(opts)
+local function get_scope(line, col, conf)
+    conf = conf or get_config()
 
     if not (line and col) then
         local curpos = vim.fn.getcurpos()
         line = line or curpos[2]
-        line = opts.show_body_at_border and border_line_resolvers[opts.border_pos](line, opts.border_pos) or line
-        col = col or (opts.indent_at_cursor_col and curpos[5] or math.huge)
+        line = conf.show_body_at_border and border_line_resolvers[conf.border_pos](line, conf.border_pos) or line
+        col = col or (conf.indent_at_cursor_col and curpos[5] or math.huge)
     end
 
-    local line_indent = get_line_indent(line, opts.border_pos)
+    local line_indent = get_line_indent(line, conf.border_pos)
     local indent = math.min(col, line_indent)
 
     local body = {}
@@ -295,13 +295,13 @@ local function get_scope(line, col, opts)
     if indent <= 0 then
         body.top, body.bottom, body.indent = 1, vim.fn.line('$'), line_indent
     else
-        body.top, body.bottom = get_scope_boundaries(line, indent, opts.border_pos)
+        body.top, body.bottom = get_scope_boundaries(line, indent, conf.border_pos)
         body.indent = indent
     end
 
     return {
         body = body,
-        border = border_resolvers[opts.border_pos](body, opts.border_pos),
+        border = border_resolvers[conf.border_pos](body, conf.border_pos),
         bufnr = vim.api.nvim_get_current_buf(),
         winid = vim.api.nvim_get_current_win(),
     }
@@ -349,32 +349,27 @@ end
 
 local function undraw_scope(opts)
     opts = opts or {}
+
     if opts.event_id and opts.event_id ~= current.event_id then
         return
     end
-    pcall(vim.api.nvim_buf_clear_namespace, current.scope.bufnr or 0, namespace, 0, -1)
+
+    local winid = current.scope.winid
+    local rendered = current.rendered
+
     current.rendered = nil
     current.scope = {}
+
+    if rendered and winid and vim.api.nvim_win_is_valid(winid) then
+        vim.api.nvim__redraw({ win = winid, valid = false })
+    end
 end
 
 local function draw_scope(scope, opts)
-    scope = scope or {}
-    opts = opts or {}
-
-    -- This function runs later via vim.defer_fn(); by then, the source buffer may be invalid or
-    -- disabled.
-    if
-        not scope.bufnr
-        or not vim.api.nvim_buf_is_valid(scope.bufnr)
+    -- The deferred render may no longer belong to the active window
+    if vim.api.nvim_get_current_win() ~= scope.winid
+        or vim.api.nvim_get_current_buf() ~= scope.bufnr
         or is_indentscope_disabled(scope.bufnr)
-    then
-        return
-    end
-
-    if
-        not scope.winid
-        or not vim.api.nvim_win_is_valid(scope.winid)
-        or vim.api.nvim_win_get_buf(scope.winid) ~= scope.bufnr
     then
         return
     end
@@ -384,34 +379,78 @@ local function draw_scope(scope, opts)
         return
     end
 
-    local leftcol = vim.api.nvim_win_call(scope.winid, function()
-        return vim.fn.winsaveview().leftcol
-    end)
-
-    local col = indent - leftcol
-    if col < 0 then
-        return
-    end
-
     local extmark_opts = {
+        ephemeral = true,
         hl_mode = 'combine',
         priority = opts.priority,
-        right_gravity = false,
         virt_text = { { symbol_icon, 'IndentScopeSymbol' } },
-        virt_text_win_col = col,
         virt_text_pos = 'overlay',
         virt_text_repeat_linebreak = true,
     }
-    local bufnr = scope.bufnr
-    for l = scope.body.top, scope.body.bottom do
-        vim.api.nvim_buf_set_extmark(bufnr, namespace, l - 1, 0, extmark_opts)
-    end
+
     current.rendered = {
-        leftcol = leftcol,
-        changedtick = vim.api.nvim_buf_get_changedtick(bufnr),
+        changedtick = vim.api.nvim_buf_get_changedtick(scope.bufnr),
         priority = opts.priority,
+        extmark_opts = extmark_opts,
     }
+
+    vim.api.nvim__redraw({ win = scope.winid, valid = false })
 end
+
+-- Render the scope using ephemeral extmarks only for the lines being redrawn in the active window,
+-- rather than decorating the entire scope.
+local last_drawn_row = -1
+
+vim.api.nvim_set_decoration_provider(namespace, {
+    on_win = function(_, winid, bufnr)
+        local rendered = current.rendered
+
+        if not rendered
+            or current.scope.winid ~= winid
+            or vim.api.nvim_get_current_win() ~= winid
+            or current.scope.bufnr ~= bufnr
+            or rendered.changedtick ~= vim.api.nvim_buf_get_changedtick(bufnr)
+        then
+            return false
+        end
+
+        -- Resolve the screen column at redraw time, so horizontal scrolling doesn't require
+        -- recomputing the scope.
+        local col = get_symbol_indent(current.scope) - vim.fn.winsaveview().leftcol
+
+        if col < 0 then
+            return false
+        end
+
+        rendered.extmark_opts.virt_text_win_col = col
+
+        last_drawn_row = -1
+        return true
+    end,
+
+    on_range = function(_, _, bufnr, begin_row, _, end_row, end_col)
+        local body = current.scope.body
+
+        -- Intersect the redrawn range with the scope body. The redraw range is end-exclusive, while
+        -- the scope boundaries are inclusive.
+        local first = math.max(begin_row, body.top - 1, last_drawn_row + 1)
+        local last = math.min(
+            end_row - (end_col == 0 and 1 or 0),
+            body.bottom - 1
+        )
+
+        for row = first, last do
+            vim.api.nvim_buf_set_extmark(
+                bufnr,
+                namespace,
+                row,
+                0,
+                current.rendered.extmark_opts
+            )
+            last_drawn_row = row
+        end
+    end,
+})
 
 local function auto_draw(opts)
     local render_id = current.event_id + 1
@@ -426,13 +465,12 @@ local function auto_draw(opts)
     local conf = get_config()
     local scope = get_scope(nil, nil, conf)
 
-    -- Skip redrawing when the existing extmarks still represent the scope correctly
+    -- Reuse the current render state when the scope and its visual settings remain unchanged
     local rendered = current.rendered
     if
         opts.lazy
         and rendered
         and scopes_are_equal(scope, current.scope)
-        and rendered.leftcol == vim.fn.winsaveview().leftcol
         and rendered.changedtick == vim.api.nvim_buf_get_changedtick(scope.bufnr)
         and rendered.priority == conf.priority
     then
@@ -465,7 +503,13 @@ end
 
 vim.api.nvim_create_augroup('rockyz.indentscope.draw', { clear = true })
 
-vim.api.nvim_create_autocmd({ 'CursorMoved', 'CursorMovedI', 'ModeChanged', 'WinScrolled' }, {
+vim.api.nvim_create_autocmd({
+    'CursorMoved',
+    'CursorMovedI',
+    'ModeChanged',
+    'WinEnter',
+    'BufEnter',
+}, {
     group = 'rockyz.indentscope.draw',
     callback = function()
         auto_draw({ lazy = true })
@@ -524,7 +568,7 @@ local function jump(side, update_jumplist)
         or current_line == scope.border.bottom and side == 'bottom'
     then
         -- Expand the scope to the outer scope
-        scope = get_scope(scope.border[side], nil, { show_body_at_border = false })
+        scope = get_scope(scope.border[side], nil, get_config({ show_body_at_border = false }))
     end
     -- Save count because add to jumplist will reset count1 to 1
     local count = vim.v.count1
@@ -532,10 +576,15 @@ local function jump(side, update_jumplist)
         vim.cmd('normal! m`')
     end
     -- Jump
-    for _ = 1, count do
+    for i = 1, count do
         jump_to_side(scope, side, true)
+
+        if i == count then
+            return
+        end
+
         -- Use `show_body_at_border = false` for continuous jump when count > 1
-        scope = get_scope(nil, nil, { show_body_at_border = false })
+        scope = get_scope(nil, nil, get_config({ show_body_at_border = false }))
         if get_symbol_indent(scope) < 0 then
             return
         end
@@ -572,8 +621,7 @@ local function textobject(include_border)
     -- Allow count only if the textobject includes border, i.e., `ai`
     local count = include_border and vim.v.count1 or 1
 
-    for _ = 1, count do
-
+    for i = 1, count do
         -- Try to place cursor on border
         local from, to = 'top', 'bottom'
         if include_border and scope.border.bottom == nil then
@@ -582,8 +630,12 @@ local function textobject(include_border)
 
         visual_select_scope(scope, from, to, include_border)
 
+        if i == count then
+            return
+        end
+
         -- Use `show_body_at_border = false` for continuous jump when count > 1
-        scope = get_scope(nil, nil, { show_body_at_border = false })
+        scope = get_scope(nil, nil, get_config({ show_body_at_border = false }))
         if get_symbol_indent(scope) < 0 then
             return
         end
@@ -643,14 +695,14 @@ vim.api.nvim_create_autocmd('ModeChanged', {
 local function incremental_selection()
     local current_selection = selection_stack[#selection_stack]
     local next_scope
-    local opts = {
+    local overrides = {
         show_body_at_border = false,
         indent_at_cursor_col = false,
     }
     local include_border = false
     if not current_selection then
         -- Empty stack means incremental selection hasn't started yet
-        next_scope = get_scope(vim.fn.line('.'), nil, opts)
+        next_scope = get_scope(vim.fn.line('.'), nil, get_config(overrides))
     elseif not current_selection.include_border then
         -- If current selection is the body of a scope, we select this entire scope including its
         -- borders
@@ -663,7 +715,7 @@ local function incremental_selection()
         if bottom then
             line = vim.fn.indent(top) < vim.fn.indent(bottom) and top or bottom
         end
-        next_scope = get_scope(line, nil, opts)
+        next_scope = get_scope(line, nil, get_config(overrides))
     end
     -- Skip the special case where the body of the scope is the entire buffer
     if next_scope.border.indent < 0 then

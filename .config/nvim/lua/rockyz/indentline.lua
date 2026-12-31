@@ -16,23 +16,22 @@ local indentline_char = has_icons and icons.lines.double_dash_vertical or '╎'
 local tab_marker = '› '
 local space_marker = '␣'
 
----@return integer
-local function get_indent_width()
-    local shiftwidth = vim.api.nvim_get_option_value('shiftwidth', {})
-    if shiftwidth > 0 then
-        return shiftwidth
-    end
-    -- 'shiftwidth=0' means to use 'tabstop'
-    return vim.api.nvim_get_option_value('tabstop', {})
-end
-
+---@param bufnr integer
 ---@return table<string, string>
-local function build_indent_listchars()
-    if vim.api.nvim_get_option_value('expandtab', {}) then
-        local indent_width = get_indent_width()
+local function build_indent_listchars(bufnr)
+    local bo = vim.bo[bufnr]
+
+    if bo.expandtab then
+        local width = bo.shiftwidth
+
+        -- 'shiftwidth=0' means to use 'tabstop'
+        if width == 0 then
+            width = bo.tabstop
+        end
+
         return {
             tab = tab_marker,
-            leadmultispace = indentline_char .. string.rep(' ', indent_width - 1),
+            leadmultispace = indentline_char .. string.rep(' ', width - 1),
         }
     end
 
@@ -42,10 +41,39 @@ local function build_indent_listchars()
     }
 end
 
----@param opt table vim.opt, vim.opt_local, vim.opt_global
-local function update_listchars(opt)
-    local listchars = build_indent_listchars()
-    opt.listchars:append(listchars)
+---@param winid integer
+local function update_listchars(winid)
+    local bufnr = vim.api.nvim_win_get_buf(winid)
+
+    if vim.bo[bufnr].buftype == 'terminal' then
+        return
+    end
+
+    local guides = build_indent_listchars(bufnr)
+
+    vim.api.nvim_win_call(winid, function()
+        local listchars = vim.opt_local.listchars:get() --[[@as table<string, string>]]
+
+        -- Avoid setting the option again if the guides are unchanged
+        if listchars.tab == guides.tab and listchars.leadmultispace == guides.leadmultispace then
+            return
+        end
+
+        listchars.tab = guides.tab
+        listchars.leadmultispace = guides.leadmultispace
+        vim.opt_local.listchars = listchars
+    end)
+end
+
+---Indentation options are buffer-local, whereas 'listchars' is window-local.
+---Update every window displaying the affected buffer.
+---@param bufnr integer
+local function update_buffer_listchars(bufnr)
+    for _, winid in ipairs(vim.api.nvim_list_wins()) do
+        if vim.api.nvim_win_get_buf(winid) == bufnr then
+            update_listchars(winid)
+        end
+    end
 end
 
 local indentline_augroup = vim.api.nvim_create_augroup('rockyz.indentline', { clear = true })
@@ -53,7 +81,16 @@ local indentline_augroup = vim.api.nvim_create_augroup('rockyz.indentline', { cl
 vim.api.nvim_create_autocmd('VimEnter', {
     group = indentline_augroup,
     callback = function()
-        update_listchars(vim.opt)
+        for _, winid in ipairs(vim.api.nvim_list_wins()) do
+            update_listchars(winid)
+        end
+    end,
+})
+
+vim.api.nvim_create_autocmd('BufWinEnter', {
+    group = indentline_augroup,
+    callback = function(ev)
+        update_buffer_listchars(ev.buf)
     end,
 })
 
@@ -61,6 +98,6 @@ vim.api.nvim_create_autocmd('OptionSet', {
     group = indentline_augroup,
     pattern = { 'shiftwidth', 'expandtab', 'tabstop' },
     callback = function()
-        update_listchars(vim.v.option_type == 'local' and vim.opt_local or vim.opt)
+        update_buffer_listchars(vim.api.nvim_get_current_buf())
     end,
 })

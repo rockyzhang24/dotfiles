@@ -524,33 +524,36 @@ function M.render_search(winid)
     vim.w[winid].scrollbar_state = state
 end
 
----Clear search markers from all windows displaying the current buffer
+---Clear search markers from all windows
 function M.clear_search()
-    local current_bufnr = vim.api.nvim_get_current_buf()
-    local winids = vim.fn.win_findbuf(current_bufnr)
-
-    for _, winid in ipairs(winids) do
+    for _, winid in ipairs(vim.api.nvim_list_wins()) do
         clear_search_markers(winid)
     end
 end
 
-local function create_dirty_component_sets()
-    return {
-        thumb = {},
-        diagnostic = {},
-        git = {},
-        search = {},
-    }
+---@alias rockyz.scrollbar.Component 'thumb'|'diagnostic'|'git'|'search'
+
+---Per-window sets of components that require scrollbar updates
+---@type table<integer, table<rockyz.scrollbar.Component, boolean>>
+local dirty = {}
+
+---@param winid integer
+---@param ... rockyz.scrollbar.Component
+local function mark_dirty(winid, ...)
+    local components = dirty[winid]
+    if not components then
+        components = {}
+        dirty[winid] = components
+    end
+
+    for i = 1, select('#', ...) do
+        local component = select(i, ...)
+        components[component] = true
+    end
 end
 
--- Per-component sets of windows (i.e., winids) that require scrollbar updates
-local dirty = create_dirty_component_sets()
-
 local function mark_all_components_dirty(winid)
-    dirty.thumb[winid] = true
-    dirty.diagnostic[winid] = true
-    dirty.git[winid] = true
-    dirty.search[winid] = true
+    mark_dirty(winid, 'thumb', 'diagnostic', 'git', 'search')
 end
 
 -- Mapping from scrollbar components to their render functions
@@ -576,12 +579,7 @@ local function schedule_flush()
     ensure_timer()
     timer:stop()
     timer:start(debounce_delay_ms, 0, vim.schedule_wrap(function()
-        if
-            not next(dirty.thumb)
-            and not next(dirty.diagnostic)
-            and not next(dirty.git)
-            and not next(dirty.search)
-        then
+        if not next(dirty) then
             return
         end
 
@@ -589,22 +587,37 @@ local function schedule_flush()
     end))
 end
 
----Render all dirty scrollbar components.
-function M.flush()
-    local dirty_components = dirty
-    dirty = create_dirty_component_sets()
+---Mark components dirty in windows displaying the given buffer in the current tabpage
+---@param bufnr integer
+---@param ... rockyz.scrollbar.Component
+local function mark_buffer_dirty(bufnr, ...)
+    local marked = false
 
-    for component, dirty_winids in pairs(dirty_components) do
-        local render_component = renders[component]
-        if render_component then
-            for winid in pairs(dirty_winids) do
-                if vim.api.nvim_win_is_valid(winid) and should_render(winid) then
-                    -- Ensure the scrollbar's buffer and floating window exist and are correctly sized
-                    -- before rendering other components on it.
-                    if ensure_scrollbar(winid) then
-                        render_component(winid)
-                    end
-                end
+    for _, winid in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+        if
+            vim.api.nvim_win_get_buf(winid) == bufnr
+            and vim.api.nvim_win_get_config(winid).relative == ''
+        then
+            mark_dirty(winid, ...)
+            marked = true
+        end
+    end
+
+    if marked then
+        schedule_flush()
+    end
+end
+
+---Render all dirty scrollbar components
+function M.flush()
+    local dirty_windows = dirty
+    dirty = {}
+
+    for winid, components in pairs(dirty_windows) do
+        -- Prepare the scrollbar once before rendering all its dirty components
+        if vim.api.nvim_win_is_valid(winid) and should_render(winid) and ensure_scrollbar(winid) then
+            for component in pairs(components) do
+                renders[component](winid)
             end
         end
     end
@@ -691,7 +704,7 @@ vim.api.nvim_create_autocmd({ 'WinScrolled' }, {
         for id in pairs(vim.v.event) do
             local winid = tonumber(id)
             if winid then
-                dirty.thumb[winid] = true
+                mark_dirty(winid, 'thumb')
             end
         end
         schedule_flush()
@@ -701,12 +714,7 @@ vim.api.nvim_create_autocmd({ 'WinScrolled' }, {
 vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI' }, {
     group = scrollbar_augroup,
     callback = function(event)
-        local winids = vim.fn.win_findbuf(event.buf)
-        for _, winid in ipairs(winids) do
-            dirty.thumb[winid] = true
-            dirty.search[winid] = true
-        end
-        schedule_flush()
+        mark_buffer_dirty(event.buf, 'thumb', 'search')
     end,
 })
 
@@ -717,11 +725,7 @@ vim.api.nvim_create_autocmd({ 'DiagnosticChanged' }, {
         -- Record the buffer changedtick at the moment diagnostics are updated.
         -- Used to ensure we only render diagnostics for the same buffer state.
         vim.b[target_bufnr].scrollbar_diagnostic_changedtick = vim.api.nvim_buf_get_changedtick(target_bufnr)
-        local winids = vim.fn.win_findbuf(target_bufnr)
-        for _, winid in ipairs(winids) do
-            dirty.diagnostic[winid] = true
-        end
-        schedule_flush()
+        mark_buffer_dirty(target_bufnr, 'diagnostic')
     end,
 })
 
@@ -745,20 +749,30 @@ vim.api.nvim_create_autocmd({ 'User' }, {
         -- Record the changedtick when Git diffs are updated
         -- Use it to render diffs only for the same buffer state
         vim.b[target_bufnr].scrollbar_git_changedtick = vim.api.nvim_buf_get_changedtick(target_bufnr)
-        local winids = vim.fn.win_findbuf(target_bufnr)
-        for _, winid in ipairs(winids) do
-            dirty.git[winid] = true
-        end
-        schedule_flush()
+        mark_buffer_dirty(target_bufnr, 'git')
     end,
 })
 
-local function mark_search_dirty()
-    local current_bufnr = vim.api.nvim_get_current_buf()
-    local winids = vim.fn.win_findbuf(current_bufnr)
-    for _, winid in ipairs(winids) do
-        dirty.search[winid] = true
+---@param pattern? string
+local function mark_search_dirty(pattern)
+    -- Bypass the search cache for patterns that may depend on the cursor or selection
+    local force_refresh_bufnr = pattern and pattern:find([[\%]], 1, true)
+        and vim.api.nvim_get_current_buf()
+
+    for _, winid in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+        if vim.api.nvim_win_get_config(winid).relative == '' then
+            local state = vim.w[winid].scrollbar_state
+            if
+                not pattern
+                or force_refresh_bufnr == vim.api.nvim_win_get_buf(winid)
+                or not state
+                or state.search_key ~= get_search_key(winid, pattern)
+            then
+                mark_dirty(winid, 'search')
+            end
+        end
     end
+
     schedule_flush()
 end
 
@@ -812,7 +826,7 @@ vim.api.nvim_create_autocmd({ 'CursorMoved' }, {
             or state.search_key ~= get_search_key(winid, pattern)
             or pattern:find([[\%]], 1, true)
         then
-            mark_search_dirty()
+            mark_search_dirty(pattern)
         end
     end,
 })

@@ -172,6 +172,7 @@ local groups = {
     Description = { fg = gray },
     IndentScopeSymbol = 'Delimiter',
     LightBulb = { fg = neutral_yellow },
+    TerminalPanelActive = 'QuickFixLine',
 
     Normal = { fg = norm_fg, bg = norm_bg },
     NormalFloat = { bg = float_norm_bg },

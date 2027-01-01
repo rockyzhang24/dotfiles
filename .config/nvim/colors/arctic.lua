@@ -138,6 +138,7 @@ local groups = {
     ProgressBar = { fg = '#0078d4' }, -- progressBar.background
     MatchedCharacters = { fg = matched_chars }, -- editorSuggestWidget.highlightForeground
     Hint = 'MatchedCharacters', -- for the hint letter in options, e.g., the q in [q]uickfix
+    TerminalPanelActive = 'QuickFixLine',
     -- Git diff
     DiffLineAdded = { bg = '#203424' }, -- diffEditor.insertedLineBackground
     DiffLineDeleted = { bg = '#442423' }, -- diffEditor.removedLineBackground

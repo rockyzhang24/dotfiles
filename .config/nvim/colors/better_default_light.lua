@@ -502,6 +502,7 @@ local groups = {
     GutterDiffChanged = 'Changed',
     IndentScopeSymbol = 'Delimiter',
     LightBulb = { fg = dark_gold },
+    TerminalPanelActive = 'QuickFixLine',
 
     -- Symbol kinds
     SymbolKindText = { fg = norm_fg, bg = 'NONE' },

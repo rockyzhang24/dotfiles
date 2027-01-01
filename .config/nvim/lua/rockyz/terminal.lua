@@ -23,6 +23,7 @@ local icons = require('rockyz.icons')
 local notify = require('rockyz.utils.notify')
 
 local term_icon = icons.misc.term
+local ns = vim.api.nvim_create_namespace('rockyz.terminal')
 
 ---@class rockyz.terminal.TerminalInfo
 ---@field jobid integer
@@ -37,7 +38,6 @@ local term_icon = icons.misc.term
 ---@field panel_width integer
 ---@field terminals table<integer, rockyz.terminal.TerminalInfo> Map from terminal index to its info
 ---@field cur_index integer|nil The index of the current terminal
----@field count_to_delete integer
 ---@field maximized boolean
 ---@field prev_height integer|nil
 
@@ -54,12 +54,6 @@ local state = {
 
     terminals = {},
     cur_index = nil,
-
-    -- Used by the case where we need to delete terminals in batch, e.g., M.only().
-    -- When we delete terminals in batch, we don't need to update the side panel and switch to the
-    -- alternative terminal upon each deletion as we do when deleting a single terminal. Instead, we
-    -- just need to update the side panel once and there's no need to switch terminal.
-    count_to_delete = 0,
 
     maximized = false,
 }
@@ -157,7 +151,6 @@ local function reset(keep_term_buf)
     state.panel_bufnr = nil
     state.terminals = {}
     state.cur_index = nil
-    state.count_to_delete = 0
     state.prev_height = nil
     state.maximized = false
 end
@@ -179,28 +172,53 @@ local function find_index_by_jobid(jobid)
     end
 end
 
+---@param start integer
+---@param finish integer
+---@param lines string[]
+local function set_panel_lines(start, finish, lines)
+    local bufnr = assert(state.panel_bufnr)
+    vim.bo[bufnr].modifiable = true
+
+    local ok, err = pcall(
+        vim.api.nvim_buf_set_lines, bufnr, start, finish, false, lines
+    )
+
+    vim.bo[bufnr].modifiable = false
+
+    if not ok then
+        error(err, 0)
+    end
+end
+
 -- Swap any two lines in the side panel
 local function panel_lines_swap(i, j)
     local i_line = vim.api.nvim_buf_get_lines(state.panel_bufnr, i - 1, i, false)[1]
     local j_line = vim.api.nvim_buf_get_lines(state.panel_bufnr, j - 1, j, false)[1]
     i_line = i_line:gsub('^%[(%d+)%]', '[' .. j .. ']')
     j_line = j_line:gsub('^%[(%d+)%]', '[' .. i .. ']')
-    vim.api.nvim_buf_set_lines(state.panel_bufnr, i - 1, i, false, { j_line })
-    vim.api.nvim_buf_set_lines(state.panel_bufnr, j - 1, j, false, { i_line })
+    set_panel_lines(i - 1, i, { j_line })
+    set_panel_lines(j - 1, j, { i_line })
 end
 
 ---@param index integer The position at which to insert the entry
 ---@param name string The terminal name in this entry
 local function insert_entry_in_side_panel(index, name)
+    local entry = string.format('[%s] %s %s', index, term_icon, name)
+
+    if #state.terminals == 1 then
+        set_panel_lines(0, -1, { entry })
+        return
+    end
+
     local lines = vim.api.nvim_buf_get_lines(state.panel_bufnr, index - 1, -1, false)
     for i, line in ipairs(lines) do
         lines[i] = line:gsub('^%[(%d+)%]', function(num)
             return '[' .. tostring(tonumber(num) + 1) .. ']'
         end)
     end
-    local entry = string.format('[%s] %s %s', index, term_icon, name)
-    vim.api.nvim_buf_set_lines(state.panel_bufnr, index , -1, false, lines)
-    vim.api.nvim_buf_set_lines(state.panel_bufnr, index - 1, index, false, { entry })
+
+    table.insert(lines, 1, entry)
+    set_panel_lines(index - 1, -1, lines)
 end
 
 ---@param index integer
@@ -211,8 +229,29 @@ local function delete_entry_in_side_panel(index)
             return '[' .. tostring(tonumber(num) - 1) .. ']'
         end)
     end
-    vim.api.nvim_buf_set_lines(state.panel_bufnr, index - 1, -2, false, lines)
-    vim.api.nvim_buf_set_lines(state.panel_bufnr, -2, -1, false, {})
+    set_panel_lines(index - 1, -1, lines)
+end
+
+local function update_panel_selection()
+    local bufnr = state.panel_bufnr
+    local index = state.cur_index
+    if not bufnr or not index then
+        return
+    end
+
+    -- Use a single extmark to highlight the active terminal independently of the cursor position.
+    -- Left gravity keeps the extmark on the same line when the entry is renamed.
+    vim.api.nvim_buf_set_extmark(bufnr, ns, index - 1, 0, {
+        id = 1,
+        line_hl_group = 'TerminalPanelActive',
+        right_gravity = false,
+    })
+
+    -- Keep the active terminal visible when the panel is open
+    local winid = state.panel_winid
+    if winid and vim.api.nvim_win_is_valid(winid) then
+        vim.api.nvim_win_set_cursor(winid, { index, 1 })
+    end
 end
 
 ---Delete the terminal given by its index
@@ -232,14 +271,11 @@ local function delete_terminal(index, keep_term_buf)
     -- Remove the entry from the side panel
     delete_entry_in_side_panel(index)
 
-    -- If the position of the deleted terminal is before the current one, we need to update the
-    -- cursor line in side panel: move it up by one. If the deleted terminal is the current one,
-    -- switch to the next terminal.
+    -- If the deleted terminal precedes the active one, adjust its index and update the panel
+    -- selection. If the active terminal is deleted, switch to the next available terminal.
     if index < state.cur_index then
         state.cur_index = state.cur_index - 1
-        if state.panel_winid and vim.api.nvim_win_is_valid(state.panel_winid) then
-            vim.api.nvim_win_set_cursor(state.panel_winid, { state.cur_index, 0 })
-        end
+        update_panel_selection()
     elseif index == state.cur_index then
         local new_index = index > #state.terminals and index - 1 or index
         M.switch(new_index)
@@ -306,33 +342,8 @@ end
 local function on_exit(jobid)
     local index = find_index_by_jobid(jobid)
 
-    -- If the terminal is one that was previously sent from the panel to the tabpage, exit directly.
-    if not index then
-        return
-    end
-
-    local bufnr = state.terminals[index].bufnr
-
-    if state.count_to_delete > 0 then
-        -- If deleting terminals in batch, e.g., M.only(), we only update the side panel
-        -- once instead of deleting an entry each time.
-        delete_buf(bufnr)
-        state.count_to_delete = state.count_to_delete - 1
-        if state.count_to_delete == 0 then
-            state.terminals = { state.terminals[state.cur_index] }
-            state.cur_index = 1
-            state.count_to_delete = 0
-
-            -- Update the side panel: keep only the current entry and remove all the others
-            local line = vim.api.nvim_buf_get_lines(state.panel_bufnr, state.cur_index - 1, state.cur_index, false)[1]
-            line = line:gsub('^%[%d+%]', '[1]')
-            vim.api.nvim_buf_set_lines(state.panel_bufnr, 0, -1, false, {})
-            vim.api.nvim_buf_set_lines(state.panel_bufnr, 0, 1, false, { line })
-        end
-    else
-        -- If deleting a single terminal, e.g., M.delete() or shell's <C-d>, we need to
-        -- update the side panel upon each deletion and switch to alternative terminal if
-        -- necessary.
+    -- The terminal may already have been removed by M.only() or moved to a tabpage.
+    if index then
         delete_terminal(index)
     end
 end
@@ -385,9 +396,11 @@ local function create_panel_buffer()
     if not state.panel_bufnr or not vim.api.nvim_buf_is_valid(state.panel_bufnr) then
         state.panel_bufnr = vim.api.nvim_create_buf(false, true)
         vim.bo[state.panel_bufnr].filetype = 'TerminalPanel'
+        vim.bo[state.panel_bufnr].modifiable = false
     end
     vim.api.nvim_win_set_buf(state.panel_winid, state.panel_bufnr)
     set_win_options(state.panel_winid)
+    vim.wo[state.panel_winid][0].cursorline = false
 end
 
 -- Open two split wins, one for terminal and another for the side panel
@@ -411,7 +424,6 @@ end
 ---@param opts? rockyz.terminal.new.Opts
 function M.new(opts)
     opts = opts or {}
-    local index = opts.index
     local was_opened = is_opened()
 
     if not was_opened then
@@ -426,7 +438,7 @@ function M.new(opts)
         return
     end
 
-    vim.api.nvim_win_set_cursor(state.panel_winid, { index or #state.terminals, 0 })
+    update_panel_selection()
     vim.api.nvim_set_current_win(state.term_winid)
 end
 
@@ -444,14 +456,35 @@ end
 
 -- Delete all terminals but the current one
 function M.only()
-    if #state.terminals <= 1 then
+    local index = state.cur_index
+    if not index or #state.terminals <= 1 then
         return
     end
 
-    state.count_to_delete = #state.terminals - 1
-    for idx = 1, #state.terminals do
-        if idx ~= state.cur_index then
-            M.delete(idx)
+    local terminals = state.terminals
+    local keep = terminals[index]
+
+    local line = vim.api.nvim_buf_get_lines(
+        state.panel_bufnr,
+        index - 1,
+        index,
+        false
+    )[1]
+    line = line:gsub('^%[%d+%]', '[1]')
+
+    -- Remove the unwanted terminals from the state before stopping their jobs, so their subsequent
+    -- on_exit callbacks have nothing to do.
+    state.terminals = { keep }
+    state.cur_index = 1
+
+    set_panel_lines(0, -1, { line })
+
+    update_panel_selection()
+
+    for _, term in ipairs(terminals) do
+        if term ~= keep then
+            pcall(vim.fn.jobstop, term.jobid)
+            delete_buf(term.bufnr)
         end
     end
 end
@@ -471,9 +504,7 @@ function M.switch(index)
         vim.api.nvim_win_set_buf(state.term_winid, state.term_bufnr)
     end
 
-    if state.panel_winid and vim.api.nvim_win_is_valid(state.panel_winid) then
-        vim.api.nvim_win_set_cursor(state.panel_winid, { index, 0 })
-    end
+    update_panel_selection()
 end
 
 local function generate_switch_func()
@@ -519,7 +550,7 @@ function M.rename()
         if input == nil then
             return
         end
-        vim.api.nvim_buf_set_lines(state.panel_bufnr, target_index - 1, target_index, false, {
+        set_panel_lines(target_index - 1, target_index, {
             '[' .. target_index .. '] ' .. term_icon .. ' ' .. input
         })
     end)
@@ -590,7 +621,7 @@ function M.open(cmd)
         set_win_options(state.term_winid)
     end
 
-    vim.api.nvim_win_set_cursor(state.panel_winid, { state.cur_index, 0 })
+    update_panel_selection()
 end
 
 ---@param cmd? string|string[] See cmd in vim.fn.jobstart()
@@ -645,7 +676,7 @@ function M.to_panel()
     set_win_options(state.term_winid)
 
     insert_entry_in_side_panel(#state.terminals, 'Terminal')
-    vim.api.nvim_win_set_cursor(state.panel_winid, { #state.terminals, 0 })
+    update_panel_selection()
 end
 
 function M.toggle_maximize()
@@ -722,19 +753,8 @@ function M.send_selection()
     end)
 end
 
----Execute the shell command in a new terminal
----@param cmd? string|string[] See cmd in vim.fn.jobstart()
-local function execute_cmd(cmd)
-    if not is_opened() then
-        M.open(cmd)
-    else
-        M.new({ cmd = cmd })
-    end
-end
-
 function M.repl()
-    local cmd = repls[vim.bo.filetype]
-    execute_cmd(cmd)
+    M.new({ cmd = repls[vim.bo.filetype] })
 end
 
 -- Run the current file

@@ -116,10 +116,7 @@ local function set_other_scrollbars_enabled(enabled)
             and vim.api.nvim_win_is_valid(winid)
             and not is_floating_window(winid)
         then
-            local scrollbar_state = vim.w[winid].scrollbar_state
-            if scrollbar_state and (enabled or scrollbar_state.is_enabled) then
-                set_scrollbar_enabled(winid)
-            end
+            set_scrollbar_enabled(winid)
         end
     end
 end

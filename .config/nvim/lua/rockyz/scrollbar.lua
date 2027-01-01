@@ -102,6 +102,11 @@ local config = {
 ---@field is_enabled? boolean Whether the scrollbar is enabled for this window
 ---@field search_key? string Key of the last rendered search state
 
+---Keep scrollbar state in Lua to avoid repeated conversions between Lua tables and window-local
+---variables. Entries are removed when their owning windows are closed.
+---@type table<integer, rockyz.scrollbar.State>
+local states_by_winid = {}
+
 local thumb_ns = vim.api.nvim_create_namespace('rockyz.scrollbar.thumb')
 local diagnostic_ns = vim.api.nvim_create_namespace('rockyz.scrollbar.diagnostic')
 local gitdiff_ns = vim.api.nvim_create_namespace('rockyz.scrollbar.gitdiff')
@@ -109,11 +114,21 @@ local search_ns = vim.api.nvim_create_namespace('rockyz.scrollbar.search')
 
 local SCROLLBAR_WIDTH = 3
 
+---Resolve the current window shorthand to an actual window id
+---@param winid? integer
+---@return integer
+local function resolve_winid(winid)
+    if not winid or winid == 0 then
+        return vim.api.nvim_get_current_win()
+    end
+    return winid
+end
+
 ---Return whether the scrollbar should render for a window
 ---@param winid integer
 ---@return boolean
 local function should_render(winid)
-    local state = vim.w[winid].scrollbar_state
+    local state = states_by_winid[winid]
     if state and not state.is_enabled then
         return false
     end
@@ -191,8 +206,8 @@ end
 ---@param winid? integer
 ---@param ns integer
 local function clear_extmarks(winid, ns)
-    winid = winid or vim.api.nvim_get_current_win()
-    local state = vim.w[winid].scrollbar_state
+    winid = resolve_winid(winid)
+    local state = states_by_winid[winid]
     if not state or not state.bufnr or not vim.api.nvim_buf_is_valid(state.bufnr) then
         return
     end
@@ -210,7 +225,7 @@ end
 ---@param winid? integer Target window ID
 ---@return boolean # If the essential floating window and the buffer are ready to use
 local function ensure_scrollbar(winid)
-    winid = winid or vim.api.nvim_get_current_win()
+    winid = resolve_winid(winid)
     local win_config = vim.api.nvim_win_get_config(winid)
     -- Ignore floating windows
     if win_config.relative ~= '' then
@@ -218,7 +233,7 @@ local function ensure_scrollbar(winid)
     end
 
     ---@type rockyz.scrollbar.State
-    local state = vim.w[winid].scrollbar_state or {}
+    local state = states_by_winid[winid] or {}
 
     local viewport_height = get_viewport_height(winid)
     if viewport_height < 1 then
@@ -260,15 +275,16 @@ local function ensure_scrollbar(winid)
     state.last_viewport_height = viewport_height
     state.last_scrollbar_column = col
     state.is_enabled = true
-    vim.w[winid].scrollbar_state = state
+    states_by_winid[winid] = state
+
     return true
 end
 
 ---Render the scrollbar thumb for a window
 ---@param winid? integer
 function M.render_thumb(winid)
-    winid = winid or vim.api.nvim_get_current_win()
-    local state = vim.w[winid].scrollbar_state
+    winid = resolve_winid(winid)
+    local state = states_by_winid[winid]
 
     local target_bufnr = vim.api.nvim_win_get_buf(winid)
     local buffer_line_count = vim.api.nvim_buf_line_count(target_bufnr)
@@ -304,7 +320,7 @@ end
 ---Render diagnostic markers for a window
 ---@param winid? integer
 function M.render_diagnostics(winid)
-    winid = winid or vim.api.nvim_get_current_win()
+    winid = resolve_winid(winid)
 
     local target_bufnr = vim.api.nvim_win_get_buf(winid)
     local diagnostics = vim.diagnostic.get(target_bufnr)
@@ -345,7 +361,7 @@ function M.render_diagnostics(winid)
 
     clear_extmarks(winid, diagnostic_ns)
 
-    local state = vim.w[winid].scrollbar_state
+    local state = states_by_winid[winid]
     local scrollbar_buffer_line_count = vim.api.nvim_buf_line_count(state.bufnr)
     for row, severity in pairs(severity_by_row) do
         -- Ensure extmarks never exceed the scrollbar buffer when the buffer shrinks during setting
@@ -366,7 +382,7 @@ local git_diff_priority = { add = 1, change = 2, delete = 3 }
 ---Render Git diff markers for a window
 ---@param winid? integer
 function M.render_git(winid)
-    winid = winid or vim.api.nvim_get_current_win()
+    winid = resolve_winid(winid)
     local target_bufnr = vim.api.nvim_win_get_buf(winid)
     local git_hunks = gitsigns.get_hunks(target_bufnr)
 
@@ -421,7 +437,7 @@ function M.render_git(winid)
 
     clear_extmarks(winid, gitdiff_ns)
 
-    local state = vim.w[winid].scrollbar_state
+    local state = states_by_winid[winid]
     local scrollbar_buffer_line_count = vim.api.nvim_buf_line_count(state.bufnr)
     for line, change_type in pairs(change_type_by_line) do
         local row = line - 1
@@ -459,17 +475,16 @@ end
 local function clear_search_markers(winid)
     clear_extmarks(winid, search_ns)
 
-    local state = vim.w[winid].scrollbar_state
+    local state = states_by_winid[winid]
     if state then
         state.search_key = nil
-        vim.w[winid].scrollbar_state = state
     end
 end
 
 ---Render search-result markers for a window.
 ---@param winid? integer
 function M.render_search(winid)
-    winid = winid or vim.api.nvim_get_current_win()
+    winid = resolve_winid(winid)
     local target_bufnr = vim.api.nvim_win_get_buf(winid)
     local search_pattern = vim.fn.getreg('/')
 
@@ -506,7 +521,7 @@ function M.render_search(winid)
 
     clear_extmarks(winid, search_ns)
 
-    local state = vim.w[winid].scrollbar_state
+    local state = states_by_winid[winid]
     local scrollbar_buffer_line_count = vim.api.nvim_buf_line_count(state.bufnr)
 
     for row in pairs(matching_rows) do
@@ -521,7 +536,6 @@ function M.render_search(winid)
     end
 
     state.search_key = get_search_key(winid, search_pattern)
-    vim.w[winid].scrollbar_state = state
 end
 
 ---Clear search markers from all windows
@@ -626,12 +640,12 @@ end
 ---Disable the scrollbar for a window
 ---@param winid? integer
 function M.disable(winid)
-    winid = winid or vim.api.nvim_get_current_win()
+    winid = resolve_winid(winid)
     if not vim.api.nvim_win_is_valid(winid) then
         return
     end
 
-    local state = vim.w[winid].scrollbar_state
+    local state = states_by_winid[winid]
     if not state or not state.is_enabled then
         return
     end
@@ -647,24 +661,22 @@ function M.disable(winid)
     state.is_enabled = false
     state.winid = nil
     state.bufnr = nil
-    vim.w[winid].scrollbar_state = state
 end
 
 ---Enable the scrollbar for a window
 ---@param winid? integer
 function M.enable(winid)
-    winid = winid or vim.api.nvim_get_current_win()
+    winid = resolve_winid(winid)
     if not vim.api.nvim_win_is_valid(winid) then
         return
     end
 
-    local state = vim.w[winid].scrollbar_state
+    local state = states_by_winid[winid]
     if state == nil or state.is_enabled then
         return
     end
 
     state.is_enabled = true
-    vim.w[winid].scrollbar_state = state
 
     mark_all_components_dirty(winid)
 
@@ -677,7 +689,14 @@ vim.api.nvim_create_autocmd('WinClosed', {
     group = scrollbar_augroup,
     callback = function(event)
         local winid = tonumber(event.match)
-        local state = vim.w[winid].scrollbar_state
+        if not winid then
+            return
+        end
+
+        local state = states_by_winid[winid]
+
+        states_by_winid[winid] = nil
+        dirty[winid] = nil
 
         if state and state.bufnr and vim.api.nvim_buf_is_valid(state.bufnr) then
             vim.api.nvim_buf_delete(state.bufnr, { force = true })
@@ -761,7 +780,7 @@ local function mark_search_dirty(pattern)
 
     for _, winid in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
         if vim.api.nvim_win_get_config(winid).relative == '' then
-            local state = vim.w[winid].scrollbar_state
+            local state = states_by_winid[winid]
             if
                 not pattern
                 or force_refresh_bufnr == vim.api.nvim_win_get_buf(winid)
@@ -819,7 +838,7 @@ vim.api.nvim_create_autocmd({ 'CursorMoved' }, {
         end
 
         local winid = vim.api.nvim_get_current_win()
-        local state = vim.w[winid].scrollbar_state
+        local state = states_by_winid[winid]
 
         if
             not state

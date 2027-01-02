@@ -13,9 +13,14 @@ end
 local max_entries = 1000
 local flush_threshold = 10
 local flush_delay_ms = 50
-local pending_buffers = {}
 local tmp_dir = vim.uv.os_tmpdir()
-local last_stored_bufnr
+
+---Capture file paths when they are visited so pending MRU entries survive buffer deletion
+---@type string[]
+local pending_files = {}
+
+---@type string?
+local last_stored_filename
 
 local ignored_filetypes = {
     gitcommit = true,
@@ -35,13 +40,10 @@ local function build_mru_list(db_file)
         return file_stat ~= nil and file_stat.type ~= 'directory' and #mru_files < max_entries
     end
 
-    while #pending_buffers > 0 do
-        local bufnr = table.remove(pending_buffers)
-        if vim.api.nvim_buf_is_valid(bufnr) and vim.bo[bufnr].buftype == '' then
-            local filename = vim.api.nvim_buf_get_name(bufnr)
-            if not vim.startswith(filename, tmp_dir) and should_add_file(filename) then
-                table.insert(mru_files, filename)
-            end
+    while #pending_files > 0 do
+        local filename = table.remove(pending_files)
+        if should_add_file(filename) then
+            table.insert(mru_files, filename)
         end
     end
 
@@ -72,9 +74,9 @@ end
 local debounced_flush
 
 function M.flush(force)
-    last_stored_bufnr = nil
+    last_stored_filename = nil
 
-    if #pending_buffers == 0 then
+    if #pending_files == 0 then
         return
     end
 
@@ -85,7 +87,7 @@ function M.flush(force)
 
     if not debounced_flush then
         debounced_flush = debounce(function()
-            if #pending_buffers > 0 then
+            if #pending_files > 0 then
                 update_mru_file()
             end
         end, flush_delay_ms, false, true)
@@ -101,32 +103,39 @@ function M.store_buf(bufnr)
         return
     end
 
-    if vim.api.nvim_buf_get_name(bufnr) == '' then
+    if vim.bo[bufnr].buftype ~= '' then
         return
     end
 
-    local buftype = vim.bo[bufnr].buftype
-    local is_supported_buftype = buftype == '' or buftype == 'acwrite'
-    if not is_supported_buftype or last_stored_bufnr == bufnr then
+    local filename = vim.api.nvim_buf_get_name(bufnr)
+    if filename == '' or (tmp_dir and vim.startswith(filename, tmp_dir)) then
         return
     end
 
-    local filetype = vim.bo[bufnr].filetype
-    if ignored_filetypes[filetype] then
+    if ignored_filetypes[vim.bo[bufnr].filetype] then
         return
     end
 
     -- Skip buffers displayed in a diff window, such as those opened by `ngd`
     vim.api.nvim_buf_call(bufnr, function()
         local winid = vim.api.nvim_get_current_win()
+
         -- `diff` may be set after BufEnter, so defer the check
         vim.schedule(function()
-            if vim.api.nvim_win_is_valid(winid) and not vim.wo[winid].diff then
-                table.insert(pending_buffers, bufnr)
-                last_stored_bufnr = bufnr
-                if #pending_buffers >= flush_threshold then
-                    M.list()
-                end
+            if not vim.api.nvim_win_is_valid(winid) or vim.wo[winid].diff then
+                return
+            end
+
+            -- Deduplicate consecutive visits in the order of scheduled callbacks
+            if last_stored_filename == filename then
+                return
+            end
+
+            pending_files[#pending_files + 1] = filename
+            last_stored_filename = filename
+
+            if #pending_files >= flush_threshold then
+                M.list()
             end
         end)
     end)

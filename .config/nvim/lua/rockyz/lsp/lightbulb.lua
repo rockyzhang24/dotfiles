@@ -3,7 +3,7 @@
 -- Like VSCode, the lightbulb is displayed at the beginning (the first column) of the same line, or
 -- the previous line if the space is not enough.
 --
--- This is implemented by using window-local extmark
+-- Render window-local lightbulbs using ephemeral extmarks and a decoration provider.
 --
 -- Reference: the source code of vim.lsp.buf.code_action() in
 -- https://github.com/neovim/neovim/blob/master/runtime/lua/vim/lsp/buf.lua
@@ -16,13 +16,40 @@ local LIGHTBULB_VIRT_TEXT_WIDTH = vim.fn.strdisplaywidth(LIGHTBULB_VIRT_TEXT)
 
 local CODE_ACTION_METHOD = 'textDocument/codeAction'
 
-local default_extmark_opts = {
+local namespace = vim.api.nvim_create_namespace('rockyz.lightbulb')
+
+---@class rockyz.Lightbulb
+---@field bufnr integer
+---@field row integer 0-based buffer line number
+
+---Store the desired lightbulb position per window instead of tracking persistent extmarks.
+---@type table<integer, rockyz.Lightbulb>
+local bulbs_by_winid = {}
+
+local extmark_opts = {
+    ephemeral = true,
     virt_text = {
         { LIGHTBULB_VIRT_TEXT, 'LightBulb' },
     },
     hl_mode = 'combine',
     virt_text_win_col = 0,
 }
+
+-- Render the lightbulb only in its owning window without storing extmarks in the buffer
+vim.api.nvim_set_decoration_provider(namespace, {
+    on_win = function(_, winid, bufnr)
+        local bulb = bulbs_by_winid[winid]
+
+        if bulb
+            and bulb.bufnr == bufnr
+            and bulb.row < vim.api.nvim_buf_line_count(bufnr)
+        then
+            vim.api.nvim_buf_set_extmark(bufnr, namespace, bulb.row, 0, extmark_opts)
+        end
+
+        return false
+    end,
+})
 
 ---Get the 1-based line number where the lightbulb should be displayed
 ---@return integer
@@ -42,69 +69,58 @@ local function get_lightbulb_line()
     return line - 1
 end
 
----Remove the lightbulb extmark
+---Remove the lightbulb from the given window
 ---@param winid integer
 local function remove_lightbulb(winid)
-    if not vim.api.nvim_win_is_valid(winid) then
+    local bulb = bulbs_by_winid[winid]
+
+    if not bulb then
         return
     end
 
-    local bufnr = vim.w[winid].bulb_bufnr
-    local ns_id = vim.w[winid].bulb_ns_id
-    local mark_id = vim.w[winid].bulb_mark_id
+    bulbs_by_winid[winid] = nil
 
-    if bufnr == nil or ns_id == nil or mark_id == nil then
-        return
+    if vim.api.nvim_win_is_valid(winid)
+        and vim.api.nvim_win_get_buf(winid) == bulb.bufnr
+    then
+        vim.api.nvim__redraw({
+            win = winid,
+            range = { bulb.row, bulb.row + 1 },
+            flush = false,
+        })
     end
-
-    if vim.api.nvim_buf_is_valid(bufnr) then
-        pcall(vim.api.nvim_buf_del_extmark, bufnr, ns_id, mark_id)
-    end
-
-    vim.w[winid].prev_lightbulb_line = nil
-    vim.w[winid].bulb_mark_id = nil
-    vim.w[winid].bulb_bufnr = nil
 end
 
----Show the lightbulb extmark
+---Show the lightbulb in the given window
 ---@param winid integer
 ---@param bufnr integer
----@param lightbulb_line integer 0-based line number
-local function show_lightbulb(winid, bufnr, lightbulb_line)
-    -- No need to update the bulb if its position does not change
-    if not vim.api.nvim_win_is_valid(winid) or not vim.api.nvim_buf_is_valid(bufnr) then
+---@param row integer 0-based buffer line number
+local function show_lightbulb(winid, bufnr, row)
+    if not vim.api.nvim_win_is_valid(winid)
+        or vim.api.nvim_win_get_buf(winid) ~= bufnr
+    then
         return
     end
 
-    if vim.w[winid].bulb_bufnr ~= bufnr then
-        remove_lightbulb(winid)
-    end
+    local bulb = bulbs_by_winid[winid]
 
-    if lightbulb_line == vim.w[winid].prev_lightbulb_line then
+    -- No redraw is needed if the lightbulb position is unchanged
+    if bulb and bulb.bufnr == bufnr and bulb.row == row then
         return
     end
 
-    -- Create a window-local namespace for the extmark
-    if vim.w[winid].bulb_ns_id == nil then
-        local ns_id = vim.api.nvim_create_namespace('rockyz.bulb.' .. winid)
-        vim.api.nvim__ns_set(ns_id, { wins = { winid } })
-        vim.w[winid].bulb_ns_id = ns_id
-    end
+    remove_lightbulb(winid)
 
-    -- Create or move the lightbulb extmark
-    local extmark_opts = vim.tbl_extend('keep', default_extmark_opts, {
-        id = vim.w[winid].bulb_mark_id,
+    bulbs_by_winid[winid] = {
+        bufnr = bufnr,
+        row = row,
+    }
+
+    vim.api.nvim__redraw({
+        win = winid,
+        range = { row, row + 1 },
+        flush = false,
     })
-    vim.w[winid].bulb_mark_id = vim.api.nvim_buf_set_extmark(
-        bufnr,
-        vim.w[winid].bulb_ns_id,
-        lightbulb_line,
-        0,
-        extmark_opts
-    )
-
-    vim.w[winid].prev_lightbulb_line = lightbulb_line
-    vim.w[winid].bulb_bufnr = bufnr
 end
 
 ---Return the diagnostics on the given line that belong to the client
@@ -286,7 +302,18 @@ local function update_lightbulb()
 end
 
 vim.api.nvim_create_augroup('rockyz.lightbulb', { clear = true })
+
 vim.api.nvim_create_autocmd({ 'CursorHold', 'CursorHoldI' }, {
     group = 'rockyz.lightbulb',
     callback = update_lightbulb,
+})
+
+vim.api.nvim_create_autocmd('WinClosed', {
+    group = 'rockyz.lightbulb',
+    callback = function(event)
+        local winid = tonumber(event.match)
+        if winid then
+            bulbs_by_winid[winid] = nil
+        end
+    end,
 })
